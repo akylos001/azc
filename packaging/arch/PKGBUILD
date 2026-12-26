@@ -4,7 +4,7 @@ pkgver=0.1.2
 pkgrel=1
 pkgdesc="AZRNOS Compositor - native Wayland compositor written in Zig"
 arch=('x86_64')
-license=('custom')
+license=('MIT')
 depends=('wayland' 'libdrm' 'mesa' 'libinput' 'libxkbcommon' 'seatd' 'pixman' 'systemd-libs')
 makedepends=('zig>=0.17.1' 'wayland-protocols' 'pkgconf')
 # Build from a local checkout: place this PKGBUILD in the repository root's packaging/arch
@@ -28,5 +28,6 @@ package() {
   cd "$startdir/../.."
   install -Dm755 "$srcdir/out/bin/azc" "$pkgdir/usr/bin/azc"
   install -Dm644 README.md "$pkgdir/usr/share/doc/azc/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/azc/LICENSE"
   install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/azc/CHANGELOG.md"
 }
