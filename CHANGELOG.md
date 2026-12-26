@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 — 2026-12-26
+
+- 修复 EGL/GLESv2 路径下画面停在第一帧、鼠标无法移动的问题：`pageFlipHandler` 在释放上一块 `gbm_bo` 时调用了 `drmModeRmFB`，但该 FB 仍缓存在 bo 的 user data 中；Mesa 复用该 bo 后 `fbForBo` 返回已删除的 FB，之后每次 `drmModePageFlip` 都失败。现在只在 GBM 真正销毁 bo 时由 `destroyFb` 调用 `drmModeRmFB`。
+- `drmModePageFlip` 失败时不再把已归还的 buffer 记为 pending；记录一次错误并请求重绘，渲染循环会在 `needs_repaint` 时重试。
+- GL 绘制客户端 surface 时，对 `XRGB8888`（不透明）buffer 关闭混合，避免 alpha 字节为 0 时在预乘混合下变得不可见。wl_shm 上传使用 `GL_BGRA_EXT`，与小端 BGRA 字节序一致；纹理第 0 行对应屏幕顶部，方向正确。
+
 ## 0.1.3 — 2026-12-26
 
 - 修复 Mesa / `amdgpu` 上 EGL 初始化失败（`EGL/GLES init failed (EglSurface)`）并回退到软件渲染的问题：枚举全部窗口 EGL config，选择 `EGL_NATIVE_VISUAL_ID` 与 GBM surface 格式一致的 config，而不是只取 `eglChooseConfig` 返回的第一个。

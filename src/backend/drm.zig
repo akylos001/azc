@@ -79,6 +79,7 @@ pub const Drm = struct {
     device_count: usize = 0,
     use_gl: bool = true,
     gbm_format: u32 = 0,
+    flip_error_logged: bool = false,
     active: bool = true,
     needs_repaint: bool = true,
 
@@ -417,12 +418,18 @@ pub const Drm = struct {
             if (c.drmModePageFlip(self.drm_fd, o.crtc_id, fb, c.DRM_MODE_PAGE_FLIP_EVENT, @ptrCast(o)) == 0) {
                 o.flip_pending = true;
                 flip_owner = self;
+                // previous buffer is released in the flip handler; stash new one
+                pending_bo[index] = bo;
+                pending_fb[index] = fb;
             } else {
+                // The buffer was never queued; give it back to GBM and retry later.
                 c.gbm_surface_release_buffer(o.gbm_surface, bo);
+                if (!self.flip_error_logged) {
+                    self.flip_error_logged = true;
+                    log.err("drm: drmModePageFlip failed for {s} (fb {d}); frame dropped, will retry", .{ o.info.nameSlice(), fb });
+                }
+                self.needs_repaint = true;
             }
-            // previous buffer is released in the flip handler; stash new one
-            pending_bo[index] = bo;
-            pending_fb[index] = fb;
         } else {
             const back = 1 - o.front;
             const d = o.dumb[back];
@@ -478,7 +485,9 @@ fn pageFlipHandler(_: c_int, _: c_uint, _: c_uint, _: c_uint, data: ?*anyopaque)
     if (owner.use_gl and idx < max_outputs) {
         if (o.prev_bo != null) {
             c.gbm_surface_release_buffer(o.gbm_surface, o.prev_bo);
-            if (o.prev_fb != 0) _ = c.drmModeRmFB(owner.drm_fd, o.prev_fb);
+            // Do NOT remove prev_fb here: the DRM FB stays cached on the gbm_bo
+            // (see fbForBo) and Mesa may reuse that bo later. The FB is removed
+            // in destroyFb when the gbm_bo itself is destroyed.
         }
         o.prev_bo = pending_bo[idx];
         o.prev_fb = pending_fb[idx];
@@ -490,8 +499,12 @@ fn pageFlipHandler(_: c_int, _: c_uint, _: c_uint, _: c_uint, data: ?*anyopaque)
 const FbMap = struct { bo: ?*c.struct_gbm_bo = null, fb: u32 = 0 };
 var fb_cache: [max_outputs * 4]FbMap = @splat(.{});
 
-fn destroyFb(_: ?*c.struct_gbm_bo, data: ?*anyopaque) callconv(.c) void {
-    _ = data;
+/// Called by GBM when a bo is destroyed: remove the DRM FB cached on it.
+fn destroyFb(bo: ?*c.struct_gbm_bo, data: ?*anyopaque) callconv(.c) void {
+    const fb: u32 = @truncate(@intFromPtr(data orelse return));
+    if (fb == 0) return;
+    const dev = c.gbm_bo_get_device(bo) orelse return;
+    _ = c.drmModeRmFB(c.gbm_device_get_fd(dev), fb);
 }
 
 fn fbForBo(fd: c_int, bo: *c.struct_gbm_bo) ?u32 {

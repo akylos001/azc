@@ -613,6 +613,13 @@ pub const Server = struct {
     }
 
     pub fn render(self: *Server) void {
+        switch (self.backend.*) {
+            .drm => |*d| if (d.needs_repaint and d.active) {
+                d.needs_repaint = false;
+                self.needs_render = true;
+            },
+            else => {},
+        }
         if (!self.needs_render) return;
         self.needs_render = false;
         self.updateReserved();
@@ -663,7 +670,11 @@ pub const Server = struct {
             .stride = s.buf_w * 4,
             .opaque_format = s.opaque_format,
         });
+        // XRGB8888 buffers may carry undefined/zero alpha bytes; blending is
+        // premultiplied (GL_ONE, GL_ONE_MINUS_SRC_ALPHA), so draw them opaque.
+        if (s.opaque_format) c.glDisable(c.GL_BLEND);
         g.drawTexture(tex, x, y, if (w > 0) w else s.buf_w, if (h > 0) h else s.buf_h);
+        if (s.opaque_format) c.glEnable(c.GL_BLEND);
     }
 
     fn composeGl(self: *Server, g: *@import("../renderer/gles.zig").GlesRenderer, oi: usize) void {
