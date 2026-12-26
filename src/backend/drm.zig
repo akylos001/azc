@@ -8,6 +8,7 @@ const c = @import("c");
 const log = @import("../core/log.zig");
 const output = @import("../output/output.zig");
 const gles = @import("../renderer/gles.zig");
+const egl_config = @import("../renderer/egl_config.zig");
 const software = @import("../renderer/software.zig");
 const input = @import("../input/input.zig");
 
@@ -77,6 +78,7 @@ pub const Drm = struct {
     devices: [64]DeviceEntry = undefined,
     device_count: usize = 0,
     use_gl: bool = true,
+    gbm_format: u32 = 0,
     active: bool = true,
     needs_repaint: bool = true,
 
@@ -223,27 +225,63 @@ pub const Drm = struct {
         }
     }
 
+    fn destroyGbmSurfaces(self: *Drm) void {
+        for (self.outputs[0..self.output_count]) |*o| {
+            if (o.gbm_surface) |gs| c.gbm_surface_destroy(gs);
+            o.gbm_surface = null;
+            o.egl_surface = null;
+        }
+    }
+
+    /// Create GBM surfaces for `format`; false if any output failed.
+    fn createGbmSurfaces(self: *Drm, format: u32) bool {
+        var ok = true;
+        for (self.outputs[0..self.output_count]) |*o| {
+            o.gbm_surface = c.gbm_surface_create(self.gbm, @intCast(o.info.width), @intCast(o.info.height), format, c.GBM_BO_USE_SCANOUT | c.GBM_BO_USE_RENDERING);
+            if (o.gbm_surface == null) {
+                log.warn("drm: gbm_surface_create({s}, {d}x{d}) failed for {s}", .{ egl_config.formatName(format), o.info.width, o.info.height, o.info.nameSlice() });
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
     fn setupRendering(self: *Drm) void {
         self.gbm = c.gbm_create_device(self.drm_fd);
-        var all_ok = self.gbm != null;
+        var all_ok = false;
         if (self.gbm != null) {
-            for (self.outputs[0..self.output_count]) |*o| {
-                o.gbm_surface = c.gbm_surface_create(self.gbm, @intCast(o.info.width), @intCast(o.info.height), c.GBM_FORMAT_XRGB8888, c.GBM_BO_USE_SCANOUT | c.GBM_BO_USE_RENDERING);
-                if (o.gbm_surface == null) all_ok = false;
-            }
-            if (all_ok) {
+            // Try XRGB8888 first, then ARGB8888. Each attempt needs a GBM surface
+            // and an EGL config whose EGL_NATIVE_VISUAL_ID equals that format.
+            for (egl_config.format_order) |format| {
+                self.destroyGbmSurfaces();
+                if (!self.createGbmSurfaces(format)) continue;
                 const first = &self.outputs[0];
-                if (gles.GlesRenderer.init(self.gbm, first.gbm_surface, first.info.width, first.info.height)) |r| {
+                if (gles.GlesRenderer.init(self.gbm, first.gbm_surface, first.info.width, first.info.height, format)) |r| {
                     self.renderer = r;
                     first.egl_surface = r.surface;
+                    all_ok = true;
                     for (self.outputs[1..self.output_count]) |*o| {
-                        o.egl_surface = c.eglCreateWindowSurface(r.display, r.config, @ptrCast(o.gbm_surface), null);
+                        o.egl_surface = self.renderer.?.createSurfaceFor(@ptrCast(o.gbm_surface)) orelse c.EGL_NO_SURFACE;
                         if (o.egl_surface == c.EGL_NO_SURFACE) all_ok = false;
                     }
+                    if (all_ok) {
+                        self.gbm_format = format;
+                        log.info("drm: EGL/GLESv2 ready, GBM format {s} (0x{x})", .{ egl_config.formatName(format), format });
+                        break;
+                    }
+                    log.warn("drm: EGL surface failed for a secondary output with {s}", .{egl_config.formatName(format)});
                 } else |e| {
-                    log.warn("drm: EGL/GLES init failed ({s}); falling back to software rendering", .{@errorName(e)});
-                    all_ok = false;
+                    log.warn("drm: EGL/GLES init failed ({s}) with GBM format {s}", .{ @errorName(e), egl_config.formatName(format) });
                 }
+                if (self.renderer) |*r| {
+                    r.deinit();
+                    self.renderer = null;
+                }
+                all_ok = false;
+            }
+            if (!all_ok) {
+                self.destroyGbmSurfaces();
+                log.warn("drm: EGL/GLES unavailable; falling back to software rendering", .{});
             }
         } else {
             log.warn("drm: gbm_create_device failed; falling back to software rendering", .{});
@@ -463,8 +501,13 @@ fn fbForBo(fd: c_int, bo: *c.struct_gbm_bo) ?u32 {
     var pitches = [_]u32{ c.gbm_bo_get_stride(bo), 0, 0, 0 };
     var offsets = [_]u32{ 0, 0, 0, 0 };
     var fb: u32 = 0;
-    if (c.drmModeAddFB2(fd, c.gbm_bo_get_width(bo), c.gbm_bo_get_height(bo), c.GBM_FORMAT_XRGB8888, &handles, &pitches, &offsets, &fb, 0) != 0) {
-        if (c.drmModeAddFB(fd, c.gbm_bo_get_width(bo), c.gbm_bo_get_height(bo), 24, 32, c.gbm_bo_get_stride(bo), handles[0], &fb) != 0) return null;
+    const bo_format = c.gbm_bo_get_format(bo);
+    if (c.drmModeAddFB2(fd, c.gbm_bo_get_width(bo), c.gbm_bo_get_height(bo), bo_format, &handles, &pitches, &offsets, &fb, 0) != 0) {
+        log.warn("drm: drmModeAddFB2 failed for GBM format 0x{x}; trying drmModeAddFB", .{bo_format});
+        if (c.drmModeAddFB(fd, c.gbm_bo_get_width(bo), c.gbm_bo_get_height(bo), 24, 32, c.gbm_bo_get_stride(bo), handles[0], &fb) != 0) {
+            log.err("drm: drmModeAddFB failed too; cannot scan out GBM buffer", .{});
+            return null;
+        }
     }
     c.gbm_bo_set_user_data(bo, @ptrFromInt(fb), destroyFb);
     return fb;

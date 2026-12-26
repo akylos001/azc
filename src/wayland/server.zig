@@ -2246,6 +2246,7 @@ test {
     _ = @import("../renderer/damage.zig");
     _ = @import("../input/keymap.zig");
     _ = @import("../renderer/cursor.zig");
+    _ = @import("../renderer/egl_config.zig");
     _ = @import("../core/cli.zig");
     _ = @import("../config/config.zig");
     _ = @import("../workspace/workspace.zig");

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3 — 2026-12-26
+
+- 修复 Mesa / `amdgpu` 上 EGL 初始化失败（`EGL/GLES init failed (EglSurface)`）并回退到软件渲染的问题：枚举全部窗口 EGL config，选择 `EGL_NATIVE_VISUAL_ID` 与 GBM surface 格式一致的 config，而不是只取 `eglChooseConfig` 返回的第一个。
+- 优先使用 `GBM_FORMAT_XRGB8888`，GBM surface 创建失败或没有匹配 config 时改用 `GBM_FORMAT_ARGB8888`。
+- 优先用 `eglGetPlatformDisplay` 获取 GBM 显示，失败时回退 `eglGetDisplay`；窗口 surface 优先用 `eglCreatePlatformWindowSurface`，失败时回退 `eglCreateWindowSurface`。
+- GBM buffer 的 DRM framebuffer 改用 `gbm_bo_get_format` 返回的实际格式调用 `drmModeAddFB2`，失败时回退 `drmModeAddFB`。
+- EGL 失败日志记录 `eglGetError()` 十六进制码、候选 config 的 visual ID、选中的 visual ID 和 GBM 格式（stderr 与 `/tmp/azc.log`）。
+- 新增单元测试：visual ID 匹配与格式回退选择。
+
 ## 0.1.2 — 2026-12-26
 
 - `azs` 自动查找顺序改为：`azc` 可执行文件所在目录（`/proc/self/exe`，例如 `~/.local/bin`）→ `PATH` → `$HOME/.local/bin` → `/usr/local/bin` → `/usr/bin`。greetd 或干净会话环境里 `~/.local/bin` 不在 `PATH` 时也能找到 `azs`。

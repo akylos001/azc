@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("c");
 const log = @import("../core/log.zig");
 const software = @import("software.zig");
+const egl_config = @import("egl_config.zig");
 
 const vertex_src =
     \\attribute vec2 a_pos;
@@ -45,16 +46,29 @@ pub const GlesRenderer = struct {
     u_use_tex: c.GLint = -1,
     width: i32,
     height: i32,
+    /// GBM format the EGL config was matched against.
+    gbm_format: u32 = egl_config.format_xrgb8888,
 
     pub const InitError = error{ EglDisplay, EglInitialize, EglConfig, EglContext, EglSurface, Shader };
 
-    /// `native_display` is a `struct gbm_device *`; `native_window` a `struct gbm_surface *`.
-    pub fn init(native_display: ?*anyopaque, native_window: ?*anyopaque, width: i32, height: i32) InitError!GlesRenderer {
-        const dpy = c.eglGetPlatformDisplay(c.EGL_PLATFORM_GBM_KHR, native_display, null);
-        if (dpy == c.EGL_NO_DISPLAY) return error.EglDisplay;
+    /// `native_display` is a `struct gbm_device *`; `native_window` a `struct gbm_surface *`
+    /// created with `gbm_format`.
+    pub fn init(native_display: ?*anyopaque, native_window: ?*anyopaque, width: i32, height: i32, gbm_format: u32) InitError!GlesRenderer {
+        var dpy = c.eglGetPlatformDisplay(c.EGL_PLATFORM_GBM_KHR, native_display, null);
+        if (dpy == c.EGL_NO_DISPLAY) {
+            log.warn("EGL: eglGetPlatformDisplay(GBM) failed (egl error 0x{x}); trying eglGetDisplay", .{@as(u32, @bitCast(c.eglGetError()))});
+            dpy = c.eglGetDisplay(@ptrCast(native_display));
+        }
+        if (dpy == c.EGL_NO_DISPLAY) {
+            log.err("EGL: no display (egl error 0x{x})", .{@as(u32, @bitCast(c.eglGetError()))});
+            return error.EglDisplay;
+        }
         var major: c.EGLint = 0;
         var minor: c.EGLint = 0;
-        if (c.eglInitialize(dpy, &major, &minor) == 0) return error.EglInitialize;
+        if (c.eglInitialize(dpy, &major, &minor) == 0) {
+            log.err("EGL: eglInitialize failed (egl error 0x{x})", .{@as(u32, @bitCast(c.eglGetError()))});
+            return error.EglInitialize;
+        }
         _ = c.eglBindAPI(c.EGL_OPENGL_ES_API);
         const attribs = [_]c.EGLint{
             c.EGL_SURFACE_TYPE,    c.EGL_WINDOW_BIT,
@@ -64,19 +78,58 @@ pub const GlesRenderer = struct {
             c.EGL_RENDERABLE_TYPE, c.EGL_OPENGL_ES2_BIT,
             c.EGL_NONE,
         };
-        var config: c.EGLConfig = null;
+        var total: c.EGLint = 0;
+        if (c.eglChooseConfig(dpy, &attribs, null, 0, &total) == 0 or total < 1) {
+            log.err("EGL: no window configs (egl error 0x{x})", .{@as(u32, @bitCast(c.eglGetError()))});
+            return error.EglConfig;
+        }
+        var configs: [256]c.EGLConfig = undefined;
+        const want: c.EGLint = @min(total, @as(c.EGLint, configs.len));
         var n: c.EGLint = 0;
-        if (c.eglChooseConfig(dpy, &attribs, &config, 1, &n) == 0 or n < 1) return error.EglConfig;
+        if (c.eglChooseConfig(dpy, &attribs, &configs, want, &n) == 0 or n < 1) {
+            log.err("EGL: eglChooseConfig failed (egl error 0x{x})", .{@as(u32, @bitCast(c.eglGetError()))});
+            return error.EglConfig;
+        }
+        var visuals: [256]u32 = undefined;
+        var i: usize = 0;
+        while (i < @as(usize, @intCast(n))) : (i += 1) {
+            var v: c.EGLint = 0;
+            _ = c.eglGetConfigAttrib(dpy, configs[i], c.EGL_NATIVE_VISUAL_ID, &v);
+            visuals[i] = @bitCast(v);
+        }
+        const count: usize = @intCast(n);
+        log.info("EGL {d}.{d}: {d} window configs; GBM format {s} (0x{x})", .{ major, minor, n, egl_config.formatName(gbm_format), gbm_format });
+        const idx = egl_config.findConfigForFormat(visuals[0..count], gbm_format) orelse {
+            var j: usize = 0;
+            while (j < count) : (j += 1) log.info("EGL: config {d} native visual 0x{x}", .{ j, visuals[j] });
+            log.warn("EGL: no config with EGL_NATIVE_VISUAL_ID == GBM format {s} (0x{x})", .{ egl_config.formatName(gbm_format), gbm_format });
+            return error.EglConfig;
+        };
+        const config = configs[idx];
+        log.info("EGL: chose config {d} with EGL_NATIVE_VISUAL_ID 0x{x} for GBM format {s}", .{ idx, visuals[idx], egl_config.formatName(gbm_format) });
         const ctx_attribs = [_]c.EGLint{ c.EGL_CONTEXT_CLIENT_VERSION, 2, c.EGL_NONE };
         const ctx = c.eglCreateContext(dpy, config, c.EGL_NO_CONTEXT, &ctx_attribs);
-        if (ctx == c.EGL_NO_CONTEXT) return error.EglContext;
-        const surf = c.eglCreateWindowSurface(dpy, config, native_window, null);
-        if (surf == c.EGL_NO_SURFACE) return error.EglSurface;
-        var self = GlesRenderer{ .display = dpy, .context = ctx, .surface = surf, .config = config, .width = width, .height = height };
-        if (c.eglMakeCurrent(dpy, surf, surf, ctx) == 0) return error.EglContext;
+        if (ctx == c.EGL_NO_CONTEXT) {
+            log.err("EGL: eglCreateContext failed (egl error 0x{x})", .{@as(u32, @bitCast(c.eglGetError()))});
+            return error.EglContext;
+        }
+        const surf = createWindowSurface(dpy, config, native_window) orelse {
+            _ = c.eglDestroyContext(dpy, ctx);
+            return error.EglSurface;
+        };
+        var self = GlesRenderer{ .display = dpy, .context = ctx, .surface = surf, .config = config, .width = width, .height = height, .gbm_format = gbm_format };
+        if (c.eglMakeCurrent(dpy, surf, surf, ctx) == 0) {
+            log.err("EGL: eglMakeCurrent failed (egl error 0x{x})", .{@as(u32, @bitCast(c.eglGetError()))});
+            return error.EglContext;
+        }
         try self.buildProgram();
         log.info("EGL {d}.{d} initialised, GL_RENDERER={s}", .{ major, minor, glString(c.GL_RENDERER) });
         return self;
+    }
+
+    /// Create an EGL window surface for another GBM surface with the chosen config.
+    pub fn createSurfaceFor(self: *GlesRenderer, native_window: ?*anyopaque) ?c.EGLSurface {
+        return createWindowSurface(self.display, self.config, native_window);
     }
 
     fn glString(name: c.GLenum) []const u8 {
@@ -225,3 +278,20 @@ pub const GlesRenderer = struct {
         return c.eglSwapBuffers(self.display, self.surface) != 0;
     }
 };
+
+/// Prefer EGL 1.5 eglCreatePlatformWindowSurface (GBM surfaces must be passed
+/// as pointers, which the legacy entry point does not guarantee on every
+/// platform), falling back to eglCreateWindowSurface.
+fn createWindowSurface(dpy: c.EGLDisplay, config: c.EGLConfig, native_window: ?*anyopaque) ?c.EGLSurface {
+    const surf = c.eglCreatePlatformWindowSurface(dpy, config, native_window, null);
+    if (surf != c.EGL_NO_SURFACE) return surf;
+    const e1: u32 = @bitCast(c.eglGetError());
+    const legacy = c.eglCreateWindowSurface(dpy, config, native_window, null);
+    if (legacy != c.EGL_NO_SURFACE) {
+        log.info("EGL: eglCreatePlatformWindowSurface failed (0x{x}); eglCreateWindowSurface succeeded", .{e1});
+        return legacy;
+    }
+    const e2: u32 = @bitCast(c.eglGetError());
+    log.err("EGL: window surface creation failed: eglCreatePlatformWindowSurface error 0x{x}, eglCreateWindowSurface error 0x{x}", .{ e1, e2 });
+    return null;
+}
