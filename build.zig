@@ -139,6 +139,7 @@ pub fn build(b: *std.Build) void {
         "tests/unit/layout_test.zig",
         "tests/unit/workspace_test.zig",
         "tests/unit/config_test.zig",
+        "tests/unit/hardware_test.zig",
         "tests/protocol/protocol_test.zig",
         "tests/integration/headless_client_test.zig",
     };

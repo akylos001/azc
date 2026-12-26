@@ -8,7 +8,7 @@ const backend_mod = @import("backend/backend.zig");
 const server_mod = @import("wayland/server.zig");
 const session = @import("session/session.zig");
 
-pub const version = "0.1.0";
+pub const version = "0.1.1";
 
 /// Make sure XDG_RUNTIME_DIR exists (tests / minimal environments).
 fn ensureRuntimeDir(gpa: std.mem.Allocator) void {
@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     log.setDebug(opts.debug);
+    log.openLogFile("/tmp/azc.log");
 
     var cfg = config_mod.Config.init(gpa);
     defer cfg.deinit();
@@ -110,7 +111,11 @@ pub fn main(init: std.process.Init) !u8 {
         .session => if (cfg.session_exec.len > 0) cfg.session_exec else null,
         .greeter => null,
     };
-    if (exec_cmd) |cmd| server.spawn(cmd);
+    if (exec_cmd) |cmd| {
+        server.spawn(cmd);
+    } else if (cli_mod.shouldAutostartShell(opts) and cfg.session_exec.len == 0) {
+        server.autostartShell();
+    }
 
     server_mod.run(server, opts.exit_after_ms);
     _ = session.Mode.session;
@@ -127,3 +132,5 @@ pub const config = @import("config/config.zig");
 pub const layout = @import("window/layout.zig");
 pub const window = @import("window/window.zig");
 pub const Manager = @import("workspace/workspace.zig").Manager;
+pub const keymap = @import("input/keymap.zig");
+pub const cursor = @import("renderer/cursor.zig");

@@ -63,6 +63,20 @@ pub const Keymap = struct {
         };
     }
 
+    /// Detect VT switch / emergency quit keys for an evdev keycode.
+    pub fn systemAction(self: *const Keymap, evdev_key: u32) SystemAction {
+        const alt = self.active(c.XKB_MOD_NAME_ALT);
+        const ctrl = self.active(c.XKB_MOD_NAME_CTRL);
+        var syms: [*c]const c.xkb_keysym_t = null;
+        const n = c.xkb_state_key_get_syms(self.state, evdev_key + 8, &syms);
+        const sym: u32 = if (n >= 1) syms[0] else 0;
+        var base_syms: [*c]const c.xkb_keysym_t = null;
+        const layout_index = c.xkb_state_key_get_layout(self.state, evdev_key + 8);
+        const bn = c.xkb_keymap_key_get_syms_by_level(self.keymap, evdev_key + 8, layout_index, 0, &base_syms);
+        const base: u32 = if (bn >= 1) base_syms[0] else 0;
+        return classifySystemKey(ctrl, alt, sym, base);
+    }
+
     /// Match a pressed evdev key against configured bindings.
     pub fn matchBind(self: *const Keymap, binds: []const config.Bind, evdev_key: u32) ?config.Action {
         const super = self.active(c.XKB_MOD_NAME_LOGO);
@@ -84,6 +98,33 @@ pub const Keymap = struct {
         return null;
     }
 };
+
+pub const SystemAction = union(enum) {
+    none,
+    /// Switch to virtual terminal 1..12.
+    switch_vt: u8,
+    /// Emergency quit (Ctrl+Alt+Backspace).
+    quit,
+};
+
+pub const sym_backspace: u32 = 0xff08;
+pub const sym_terminate_server: u32 = 0xfed5;
+pub const sym_f1: u32 = 0xffbe;
+pub const sym_f12: u32 = 0xffc9;
+pub const sym_vt_1: u32 = 0x1008fe01;
+pub const sym_vt_12: u32 = 0x1008fe0c;
+
+/// Pure classification of compositor-level system keys (VT switch / emergency quit).
+/// `sym` is the symbol produced with current modifiers, `base` the level-0 symbol.
+pub fn classifySystemKey(ctrl: bool, alt: bool, sym: u32, base: u32) SystemAction {
+    if (sym >= sym_vt_1 and sym <= sym_vt_12) return .{ .switch_vt = @intCast(sym - sym_vt_1 + 1) };
+    if (base >= sym_vt_1 and base <= sym_vt_12) return .{ .switch_vt = @intCast(base - sym_vt_1 + 1) };
+    if (!(ctrl and alt)) return .none;
+    if (sym == sym_backspace or base == sym_backspace or sym == sym_terminate_server or base == sym_terminate_server) return .quit;
+    if (sym >= sym_f1 and sym <= sym_f12) return .{ .switch_vt = @intCast(sym - sym_f1 + 1) };
+    if (base >= sym_f1 and base <= sym_f12) return .{ .switch_vt = @intCast(base - sym_f1 + 1) };
+    return .none;
+}
 
 fn zcopy(buf: []u8, s: []const u8) [*:0]const u8 {
     const len = @min(s.len, buf.len - 1);
@@ -109,4 +150,42 @@ test "keymap compiles and matches bindings" {
     km.update(42, false);
     km.update(125, false);
     try std.testing.expect(km.matchBind(cfg.binds.items, 35) == null);
+}
+
+test "system keys: Ctrl+Alt+F1..F12 switch VT" {
+    var i: u32 = 0;
+    while (i < 12) : (i += 1) {
+        const a = classifySystemKey(true, true, sym_f1 + i, sym_f1 + i);
+        try std.testing.expect(a == .switch_vt);
+        try std.testing.expectEqual(@as(u8, @intCast(i + 1)), a.switch_vt);
+    }
+    // xkb normally translates Ctrl+Alt+Fn into XF86Switch_VT_n
+    const b = classifySystemKey(true, true, sym_vt_1 + 2, sym_f1 + 2);
+    try std.testing.expectEqual(@as(u8, 3), b.switch_vt);
+    const d = classifySystemKey(false, false, sym_vt_12, sym_vt_12);
+    try std.testing.expectEqual(@as(u8, 12), d.switch_vt);
+    // plain F1 without Ctrl+Alt is not a VT switch
+    try std.testing.expect(classifySystemKey(false, false, sym_f1, sym_f1) == .none);
+    try std.testing.expect(classifySystemKey(true, false, sym_f1, sym_f1) == .none);
+}
+
+test "system keys: Ctrl+Alt+Backspace emergency quit" {
+    try std.testing.expect(classifySystemKey(true, true, sym_backspace, sym_backspace) == .quit);
+    try std.testing.expect(classifySystemKey(true, true, sym_terminate_server, sym_backspace) == .quit);
+    try std.testing.expect(classifySystemKey(false, true, sym_backspace, sym_backspace) == .none);
+    try std.testing.expect(classifySystemKey(true, false, sym_backspace, sym_backspace) == .none);
+}
+
+test "system keys: real xkb state with Ctrl+Alt held" {
+    var km = try Keymap.init(std.testing.allocator, "us", "", "");
+    defer km.deinit();
+    // KEY_LEFTCTRL = 29, KEY_LEFTALT = 56, KEY_F2 = 60, KEY_BACKSPACE = 14
+    km.update(29, true);
+    km.update(56, true);
+    const a = km.systemAction(60);
+    try std.testing.expect(a == .switch_vt and a.switch_vt == 2);
+    try std.testing.expect(km.systemAction(14) == .quit);
+    km.update(56, false);
+    km.update(29, false);
+    try std.testing.expect(km.systemAction(60) == .none);
 }

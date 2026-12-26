@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1 — 2026-12-26
+
+真机（RTX 4060 + greetd/AZG）测试后的修复。
+
+- `Ctrl+Alt+F1`..`F12` 在合成器层拦截（`XF86Switch_VT_n` 以及 `Ctrl+Alt+Fn` 回退），通过 `libseat_switch_session` 切换 VT，不依赖窗口焦点，也不会转发给客户端。
+- `Ctrl+Alt+Backspace`（含 `Terminate_Server`）紧急退出。
+- libseat 暂停/恢复：暂停时挂起 libinput 并停止渲染；恢复时恢复 libinput、清除未完成的 page flip、重新 modeset 并重绘，便于在 TTY 之间来回切换。
+- 内置软件鼠标箭头（约 16x22，白底黑边），绘制在所有窗口和 layer surface 之上，pixman 与 EGL/GLESv2 两条渲染路径都支持；指针初始位于主输出中心，移动时限制在输出范围内并请求重绘。
+- `--session` 模式在没有 `--exec`、非 `--headless` 且未传 `--no-autostart` 时，在 Wayland socket 就绪后自动启动 `azs`（查找 `PATH`、`/usr/local/bin/azs`、`/usr/bin/azs`）。找不到时只记录警告并继续运行。
+- 启动诊断写入 stderr，并在可写时追加到 `/tmp/azc.log`：DRM 设备、输出名称与分辨率、渲染器（EGL/GLESv2 或 pixman 回退）、libinput 键盘/指针设备数量与名称。
+- 新增单元测试：VT 切换识别、紧急退出、光标绘制与边界限制、`--no-autostart` 解析。
+
 ## 0.1.0 — 2026-12-25
 
 首个可构建、可测试的 AZC 版本（对应规范 V1.1 阶段 0 / 阶段 2 起步）。

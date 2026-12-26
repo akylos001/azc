@@ -307,6 +307,17 @@ pub const Drm = struct {
         };
     }
 
+    /// Ask libseat to switch to virtual terminal `vt` (1..12).
+    pub fn switchSession(self: *Drm, vt: u8) void {
+        if (self.seat == null) return;
+        const rc = c.libseat_switch_session(self.seat, @intCast(vt));
+        if (rc < 0) {
+            log.warn("drm: VT switch to tty{d} failed (rc {d})", .{ vt, rc });
+        } else {
+            log.info("drm: requested VT switch to tty{d}", .{vt});
+        }
+    }
+
     pub fn seatFd(self: *Drm) c_int {
         return c.libseat_get_fd(self.seat);
     }
@@ -319,10 +330,13 @@ pub const Drm = struct {
             if (self.input) |*in| {
                 if (self.active) in.resumeInput() else in.suspendInput();
             }
-            if (self.active) {
-                for (self.outputs[0..self.output_count]) |*o| o.modeset_done = false;
-                self.needs_repaint = true;
+            // A page flip issued before the switch never completes; drop it so
+            // rendering is not blocked forever after coming back.
+            for (self.outputs[0..self.output_count]) |*o| {
+                o.flip_pending = false;
+                if (self.active) o.modeset_done = false;
             }
+            if (self.active) self.needs_repaint = true;
             log.info("drm: seat {s}", .{if (self.active) "enabled" else "disabled"});
         }
     }

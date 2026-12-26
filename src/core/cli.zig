@@ -14,6 +14,8 @@ pub const Options = struct {
     exec: ?[]const u8 = null,
     /// Exit after this many milliseconds (testing aid).
     exit_after_ms: ?u64 = null,
+    /// Do not auto-start `azs` in --session mode.
+    no_autostart: bool = false,
 };
 
 pub const ParseError = error{ UnknownOption, MissingValue, ConflictingModes };
@@ -37,6 +39,8 @@ pub fn parse(args: []const []const u8) ParseError!Options {
             o.mode_explicit = true;
         } else if (std.mem.eql(u8, a, "--headless")) {
             o.headless = true;
+        } else if (std.mem.eql(u8, a, "--no-autostart")) {
+            o.no_autostart = true;
         } else if (std.mem.eql(u8, a, "--debug")) {
             o.debug = true;
         } else if (std.mem.eql(u8, a, "--config") or std.mem.eql(u8, a, "-c")) {
@@ -86,7 +90,8 @@ pub const help_text =
     \\Key bindings (defaults): Super+Return spawn terminal, Super+Q close, Super+H/J/K/L focus,
     \\  Super+Shift+H/L move, Super+F fullscreen, Super+V floating, Super+1..9 workspace,
     \\  Super+Shift+E quit.
-    \\Exit: Super+Shift+E, SIGTERM or SIGINT.
+    \\Exit: Super+Shift+E, Ctrl+Alt+Backspace, SIGTERM or SIGINT.
+    \\VT switch: Ctrl+Alt+F1..F12.
     \\
 ;
 
@@ -99,4 +104,21 @@ test "cli parsing" {
     try std.testing.expectError(error.UnknownOption, parse(&.{ "azc", "--bogus" }));
     try std.testing.expectError(error.MissingValue, parse(&.{ "azc", "--config" }));
     try std.testing.expectError(error.ConflictingModes, parse(&.{ "azc", "--session", "--greeter" }));
+}
+
+/// Whether the session should auto-start the AZS desktop shell.
+pub fn shouldAutostartShell(o: Options) bool {
+    return o.mode == .session and !o.headless and o.exec == null and !o.no_autostart;
+}
+
+test "autostart flag parsing" {
+    const d = try parse(&.{"azc"});
+    try std.testing.expect(!d.no_autostart);
+    try std.testing.expect(shouldAutostartShell(d));
+    const n = try parse(&.{ "azc", "--session", "--no-autostart" });
+    try std.testing.expect(n.no_autostart);
+    try std.testing.expect(!shouldAutostartShell(n));
+    try std.testing.expect(!shouldAutostartShell(try parse(&.{ "azc", "--greeter" })));
+    try std.testing.expect(!shouldAutostartShell(try parse(&.{ "azc", "--headless" })));
+    try std.testing.expect(!shouldAutostartShell(try parse(&.{ "azc", "--exec", "foot" })));
 }

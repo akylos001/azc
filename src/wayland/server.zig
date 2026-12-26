@@ -20,6 +20,7 @@ const backend_mod = @import("../backend/backend.zig");
 const software = @import("../renderer/software.zig");
 const damage_mod = @import("../renderer/damage.zig");
 const keymap_mod = @import("../input/keymap.zig");
+const cursor = @import("../renderer/cursor.zig");
 const input_mod = @import("../input/input.zig");
 const session = @import("../session/session.zig");
 
@@ -322,6 +323,53 @@ pub const Server = struct {
         log.info("spawned '{s}' (pid {d}) on WAYLAND_DISPLAY={s}", .{ cmd, pid, self.socket_name });
     }
 
+    /// Startup hardware diagnostics (stderr + /tmp/azc.log).
+    pub fn logDiagnostics(self: *Server) void {
+        switch (self.backend.*) {
+            .headless => |*h| {
+                log.info("diag: backend=headless renderer=pixman output {s} {d}x{d}", .{ h.info.nameSlice(), h.info.width, h.info.height });
+            },
+            .drm => |*d| {
+                log.info("diag: DRM device {s}", .{std.mem.sliceTo(&d.drm_path, 0)});
+                for (d.outputs[0..d.output_count], 0..) |*o, i| {
+                    log.info("diag: output {d}: {s} {d}x{d}", .{ i, o.info.nameSlice(), o.info.width, o.info.height });
+                }
+                log.info("diag: renderer = {s}", .{if (d.use_gl) "EGL/GLESv2" else "pixman fallback"});
+                var keyboards: usize = 0;
+                var pointers: usize = 0;
+                if (d.input) |*in| {
+                    in.dispatch();
+                    while (in.nextEvent()) |ev| {
+                        defer c.libinput_event_destroy(ev);
+                        if (input_mod.classify(ev) != .device_added) continue;
+                        const dev = c.libinput_event_get_device(ev);
+                        const nm = c.libinput_device_get_name(dev);
+                        const name: []const u8 = if (nm != null) std.mem.span(@as([*:0]const u8, @ptrCast(nm))) else "?";
+                        const is_kb = c.libinput_device_has_capability(dev, c.LIBINPUT_DEVICE_CAP_KEYBOARD) != 0;
+                        const is_ptr = c.libinput_device_has_capability(dev, c.LIBINPUT_DEVICE_CAP_POINTER) != 0;
+                        if (is_kb) keyboards += 1;
+                        if (is_ptr) pointers += 1;
+                        log.info("diag: input device '{s}' keyboard={} pointer={}", .{ name, is_kb, is_ptr });
+                    }
+                }
+                log.info("diag: libinput keyboards={d} pointers={d}", .{ keyboards, pointers });
+                if (keyboards == 0) log.warn("diag: no libinput keyboard opened", .{});
+                if (pointers == 0) log.warn("diag: no libinput pointer opened", .{});
+            },
+        }
+    }
+
+    /// Session mode: start the AZS desktop shell if it can be found.
+    pub fn autostartShell(self: *Server) void {
+        var buf: [1024]u8 = undefined;
+        if (findExecutable("azs", &buf)) |path| {
+            log.info("session: auto-starting {s}", .{path});
+            self.spawn(path);
+        } else {
+            log.warn("session: 'azs' not found in PATH, /usr/local/bin or /usr/bin; continuing without the desktop shell (start it manually or use --exec)", .{});
+        }
+    }
+
     pub fn requestQuit(self: *Server) void {
         self.running = false;
     }
@@ -535,6 +583,7 @@ pub const Server = struct {
                 drawSurfaceSoftware(r, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
             }
         }
+        if (oi == 0) cursor.drawSoftware(r, @intFromFloat(self.pointer_x), @intFromFloat(self.pointer_y));
     }
 
     fn popupPosition(self: *Server, pp: *Popup) Point {
@@ -646,6 +695,7 @@ pub const Server = struct {
                 drawSurfaceGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
             }
         }
+        if (oi == 0) cursor.drawGl(g, @intFromFloat(self.pointer_x), @intFromFloat(self.pointer_y));
     }
 
     // ------------------------------------------------------------ focus/input
@@ -702,6 +752,28 @@ pub const Server = struct {
 
     pub fn handleKey(self: *Server, evdev_key: u32, pressed: bool) void {
         self.keymap.update(evdev_key, pressed);
+        // System keys are handled by the compositor itself, before any binding
+        // or client sees them, independent of which surface has keyboard focus.
+        const sys = self.keymap.systemAction(evdev_key);
+        switch (sys) {
+            .none => {},
+            .switch_vt => |vt| {
+                if (pressed) {
+                    switch (self.backend.*) {
+                        .drm => |*d| d.switchSession(vt),
+                        else => log.info("VT switch to tty{d} ignored on headless backend", .{vt}),
+                    }
+                }
+                return;
+            },
+            .quit => {
+                if (pressed) {
+                    log.info("Ctrl+Alt+Backspace: emergency quit", .{});
+                    self.requestQuit();
+                }
+                return;
+            },
+        }
         if (pressed) {
             if (self.keymap.matchBind(self.cfg.binds.items, evdev_key)) |action| {
                 self.runAction(action);
@@ -798,8 +870,9 @@ pub const Server = struct {
 
     pub fn pointerMotion(self: *Server, x: f64, y: f64) void {
         const info = self.backend.outputInfo(0);
-        self.pointer_x = std.math.clamp(x, 0, @as(f64, @floatFromInt(info.width - 1)));
-        self.pointer_y = std.math.clamp(y, 0, @as(f64, @floatFromInt(info.height - 1)));
+        self.pointer_x = cursor.clampCoord(x, info.width);
+        self.pointer_y = cursor.clampCoord(y, info.height);
+        self.scheduleRender();
         const px: i32 = @intFromFloat(self.pointer_x);
         const py: i32 = @intFromFloat(self.pointer_y);
         const hit = if (self.button_grab) |g| Hit{ .surface = g, .x = 0, .y = 0 } else self.surfaceAt(px, py);
@@ -2082,7 +2155,13 @@ fn onDrmFd(_: c_int, _: u32, data: ?*anyopaque) callconv(.c) c_int {
 fn onSeatFd(_: c_int, _: u32, data: ?*anyopaque) callconv(.c) c_int {
     const server = serverOf(data);
     switch (server.backend.*) {
-        .drm => |*d| d.dispatchSeat(),
+        .drm => |*d| {
+            d.dispatchSeat();
+            if (d.needs_repaint) {
+                d.needs_repaint = false;
+                server.scheduleRender();
+            }
+        },
         else => {},
     }
     return 0;
@@ -2141,13 +2220,16 @@ pub fn run(server: *Server, exit_after_ms: ?u64) void {
             _ = c.wl_event_loop_add_fd(server.loop, d.drm_fd, c.WL_EVENT_READABLE, onDrmFd, server);
             _ = c.wl_event_loop_add_fd(server.loop, d.seatFd(), c.WL_EVENT_READABLE, onSeatFd, server);
             if (d.input) |*in| _ = c.wl_event_loop_add_fd(server.loop, in.fd(), c.WL_EVENT_READABLE, onInputFd, server);
-            const info = server.backend.outputInfo(0);
-            server.pointer_x = @floatFromInt(@divFloor(info.width, 2));
-            server.pointer_y = @floatFromInt(@divFloor(info.height, 2));
         },
         else => {},
     }
-
+    {
+        const info = server.backend.outputInfo(0);
+        server.pointer_x = @floatFromInt(@divFloor(info.width, 2));
+        server.pointer_y = @floatFromInt(@divFloor(info.height, 2));
+        server.scheduleRender();
+    }
+    server.logDiagnostics();
     while (server.running) {
         c.wl_display_flush_clients(server.display);
         _ = c.wl_event_loop_dispatch(server.loop, 50);
@@ -2160,7 +2242,29 @@ test {
     _ = @import("../renderer/software.zig");
     _ = @import("../renderer/damage.zig");
     _ = @import("../input/keymap.zig");
+    _ = @import("../renderer/cursor.zig");
     _ = @import("../core/cli.zig");
     _ = @import("../config/config.zig");
     _ = @import("../workspace/workspace.zig");
+}
+
+fn isExecutable(path: [:0]const u8) bool {
+    return c.access(path.ptr, c.X_OK) == 0;
+}
+
+/// Locate an executable by name: PATH first, then /usr/local/bin and /usr/bin.
+pub fn findExecutable(name: []const u8, buf: []u8) ?[]const u8 {
+    if (log.getenv("PATH")) |path| {
+        var it = std.mem.splitScalar(u8, path, ':');
+        while (it.next()) |dir| {
+            if (dir.len == 0) continue;
+            const p = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
+            if (isExecutable(p)) return buf[0..p.len];
+        }
+    }
+    for ([_][]const u8{ "/usr/local/bin", "/usr/bin" }) |dir| {
+        const p = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
+        if (isExecutable(p)) return buf[0..p.len];
+    }
+    return null;
 }

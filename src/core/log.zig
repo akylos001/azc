@@ -4,6 +4,13 @@ const std = @import("std");
 pub const Level = enum(u8) { debug = 0, info = 1, warn = 2, err = 3 };
 
 var min_level: Level = .info;
+/// Optional mirror of all log lines (hardware diagnostics), e.g. /tmp/azc.log.
+var file_fd: c_int = -1;
+
+/// Mirror log output to `path` (append). Failure is ignored.
+pub fn openLogFile(path: [*:0]const u8) void {
+    file_fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+}
 
 pub fn setLevel(l: Level) void {
     min_level = l;
@@ -27,6 +34,7 @@ fn write(level: Level, comptime fmt: []const u8, args: anytype) void {
     const total = prefix.len + body.len;
     buf[total] = '\n';
     _ = std.c.write(2, buf[0 .. total + 1].ptr, total + 1);
+    if (file_fd >= 0) _ = std.c.write(file_fd, buf[0 .. total + 1].ptr, total + 1);
 }
 
 pub fn debug(comptime fmt: []const u8, args: anytype) void {
