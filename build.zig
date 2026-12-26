@@ -163,8 +163,8 @@ pub fn build(b: *std.Build) void {
 
 fn linkLibs(m: *std.Build.Module) void {
     const libs = [_][]const u8{
-        "wayland-server", "drm",       "gbm",     "EGL",  "GLESv2",
-        "libinput",       "xkbcommon", "libseat", "udev", "pixman-1",
+        "wayland-server", "drm",       "gbm",     "EGL",     "GLESv2",
+        "libinput",       "xkbcommon", "libseat", "libudev", "pixman-1",
     };
     for (libs) |l| m.linkSystemLibrary(l, .{});
 }
