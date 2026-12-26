@@ -42,3 +42,56 @@ test "autostart flag parsing" {
     try std.testing.expect(!cli.shouldAutostartShell(try cli.parse(&.{ "azc", "--headless", "--session" })));
     try std.testing.expect(!cli.shouldAutostartShell(try cli.parse(&.{ "azc", "--exec", "azs" })));
 }
+
+fn touch(dir: []const u8, name: []const u8) !void {
+    var pb: [512]u8 = undefined;
+    const p = try std.fmt.bufPrintSentinel(&pb, "{s}/{s}", .{ dir, name }, 0);
+    const fd = std.c.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o755));
+    if (fd < 0) return error.CreateFailed;
+    _ = std.c.close(fd);
+}
+
+fn mkdirp(path: [:0]const u8) void {
+    _ = std.c.mkdir(path.ptr, 0o755);
+}
+
+test "azs discovery: directory of the azc binary wins" {
+    const base = "/tmp/azc-find-exe";
+    mkdirp(base);
+    mkdirp(base ++ "/bin");
+    mkdirp(base ++ "/path");
+    try touch(base ++ "/bin", "azs");
+    try touch(base ++ "/path", "azs");
+    var buf: [1024]u8 = undefined;
+    var searched: [4096]u8 = undefined;
+    var n: usize = 0;
+    const found = azc.server_api.findExecutableIn("azs", &buf, .{ .exe_dir = base ++ "/bin", .path = base ++ "/path" }, &searched, &n);
+    try std.testing.expect(found != null);
+    try std.testing.expectEqualStrings(base ++ "/bin/azs", found.?);
+}
+
+test "azs discovery: $HOME/.local/bin when not beside azc or on PATH" {
+    const base = "/tmp/azc-find-home";
+    mkdirp(base);
+    mkdirp(base ++ "/home");
+    mkdirp(base ++ "/home/.local");
+    mkdirp(base ++ "/home/.local/bin");
+    mkdirp(base ++ "/empty");
+    try touch(base ++ "/home/.local/bin", "azs");
+    var buf: [1024]u8 = undefined;
+    var searched: [4096]u8 = undefined;
+    var n: usize = 0;
+    const found = azc.server_api.findExecutableIn("azs", &buf, .{ .exe_dir = base ++ "/empty", .path = base ++ "/empty", .home = base ++ "/home" }, &searched, &n);
+    try std.testing.expect(found != null);
+    try std.testing.expectEqualStrings(base ++ "/home/.local/bin/azs", found.?);
+    // not found anywhere: searched list records the candidates
+    const missing = azc.server_api.findExecutableIn("azs-missing-xyz", &buf, .{ .exe_dir = base ++ "/empty", .home = base ++ "/home" }, &searched, &n);
+    try std.testing.expect(missing == null);
+    try std.testing.expect(std.mem.indexOf(u8, searched[0..n], base ++ "/home/.local/bin/azs-missing-xyz") != null);
+    try std.testing.expect(std.mem.indexOf(u8, searched[0..n], "/usr/bin/azs-missing-xyz") != null);
+}
+
+test "azs discovery: exe dir of this test binary is resolvable" {
+    var b: [1024]u8 = undefined;
+    try std.testing.expect(azc.server_api.selfExeDir(&b) != null);
+}

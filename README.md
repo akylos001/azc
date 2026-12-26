@@ -5,7 +5,7 @@ AZC 与 AZS（桌面 Shell）、AZG（登录界面）是三个独立、自包含
 
 - 规范：AZRNOS 桌面系统开发规范 V1.1
 - 语言/工具链：Zig 0.17.1
-- 版本：0.1.1
+- 版本：0.1.2
 
 ## 功能概览
 
@@ -180,7 +180,7 @@ azc/
 └── packaging/arch/PKGBUILD
 ```
 
-## 当前限制（0.1.1）
+## 当前限制（0.1.2）
 
 - 客户端 buffer 目前支持 `wl_shm`（ARGB8888 / XRGB8888）；`linux-dmabuf` 尚未实现。
 - 第二阶段协议（`ext-workspace-v1`、`ext-foreign-toplevel-list-v1`、`fractional-scale-v1`、`viewporter`、`ext-session-lock-v1`、输入法协议等）尚未实现。

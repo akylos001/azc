@@ -1,6 +1,6 @@
 # Maintainer: Akylos
 pkgname=azc
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc="AZRNOS Compositor - native Wayland compositor written in Zig"
 arch=('x86_64')

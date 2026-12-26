@@ -362,11 +362,14 @@ pub const Server = struct {
     /// Session mode: start the AZS desktop shell if it can be found.
     pub fn autostartShell(self: *Server) void {
         var buf: [1024]u8 = undefined;
-        if (findExecutable("azs", &buf)) |path| {
-            log.info("session: auto-starting {s}", .{path});
+        var searched: [4096]u8 = undefined;
+        var searched_len: usize = 0;
+        if (findExecutable("azs", &buf, &searched, &searched_len)) |path| {
+            log.info("session: found azs at {s}; auto-starting it", .{path});
             self.spawn(path);
         } else {
-            log.warn("session: 'azs' not found in PATH, /usr/local/bin or /usr/bin; continuing without the desktop shell (start it manually or use --exec)", .{});
+            log.warn("session: 'azs' not found; searched: {s}", .{searched[0..searched_len]});
+            log.warn("session: continuing without the desktop shell (install azs next to azc, e.g. ~/.local/bin/azs, or use --exec)", .{});
         }
     }
 
@@ -2252,19 +2255,76 @@ fn isExecutable(path: [:0]const u8) bool {
     return c.access(path.ptr, c.X_OK) == 0;
 }
 
-/// Locate an executable by name: PATH first, then /usr/local/bin and /usr/bin.
-pub fn findExecutable(name: []const u8, buf: []u8) ?[]const u8 {
-    if (log.getenv("PATH")) |path| {
+fn noteSearched(searched: []u8, len: *usize, path: []const u8) void {
+    const sep: []const u8 = if (len.* == 0) "" else ", ";
+    if (len.* + sep.len + path.len > searched.len) return;
+    @memcpy(searched[len.*..][0..sep.len], sep);
+    len.* += sep.len;
+    @memcpy(searched[len.*..][0..path.len], path);
+    len.* += path.len;
+}
+
+fn tryCandidate(buf: []u8, searched: []u8, len: *usize, dir: []const u8, name: []const u8) ?[]const u8 {
+    const d = if (dir.len > 1 and dir[dir.len - 1] == '/') dir[0 .. dir.len - 1] else dir;
+    const p = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ d, name }, 0) catch return null;
+    noteSearched(searched, len, buf[0..p.len]);
+    if (isExecutable(p)) return buf[0..p.len];
+    return null;
+}
+
+pub const SearchDirs = struct {
+    /// Directory containing the running azc binary.
+    exe_dir: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+};
+
+/// Directory of the running executable, from /proc/self/exe.
+pub fn selfExeDir(buf: []u8) ?[]const u8 {
+    var tmp: [1024]u8 = undefined;
+    const n = c.readlink("/proc/self/exe", &tmp, tmp.len);
+    if (n <= 0) return null;
+    const full = tmp[0..@intCast(n)];
+    const slash = std.mem.lastIndexOfScalar(u8, full, '/') orelse return null;
+    const dir = if (slash == 0) full[0..1] else full[0..slash];
+    if (dir.len > buf.len) return null;
+    @memcpy(buf[0..dir.len], dir);
+    return buf[0..dir.len];
+}
+
+/// Search order: directory of the azc binary, PATH, $HOME/.local/bin,
+/// /usr/local/bin, /usr/bin. Every candidate is appended to `searched`.
+pub fn findExecutableIn(name: []const u8, buf: []u8, dirs: SearchDirs, searched: []u8, searched_len: *usize) ?[]const u8 {
+    searched_len.* = 0;
+    if (dirs.exe_dir) |d| {
+        if (d.len > 0) if (tryCandidate(buf, searched, searched_len, d, name)) |p| return p;
+    }
+    if (dirs.path) |path| {
         var it = std.mem.splitScalar(u8, path, ':');
         while (it.next()) |dir| {
             if (dir.len == 0) continue;
-            const p = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
-            if (isExecutable(p)) return buf[0..p.len];
+            if (tryCandidate(buf, searched, searched_len, dir, name)) |p| return p;
+        }
+    }
+    if (dirs.home) |home| {
+        if (home.len > 0) {
+            var hb: [1024]u8 = undefined;
+            if (std.fmt.bufPrint(&hb, "{s}/.local/bin", .{home})) |d| {
+                if (tryCandidate(buf, searched, searched_len, d, name)) |p| return p;
+            } else |_| {}
         }
     }
     for ([_][]const u8{ "/usr/local/bin", "/usr/bin" }) |dir| {
-        const p = std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
-        if (isExecutable(p)) return buf[0..p.len];
+        if (tryCandidate(buf, searched, searched_len, dir, name)) |p| return p;
     }
     return null;
+}
+
+pub fn findExecutable(name: []const u8, buf: []u8, searched: []u8, searched_len: *usize) ?[]const u8 {
+    var exe_buf: [1024]u8 = undefined;
+    return findExecutableIn(name, buf, .{
+        .exe_dir = selfExeDir(&exe_buf),
+        .path = log.getenv("PATH"),
+        .home = log.getenv("HOME"),
+    }, searched, searched_len);
 }

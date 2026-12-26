@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 — 2026-12-26
+
+- `azs` 自动查找顺序改为：`azc` 可执行文件所在目录（`/proc/self/exe`，例如 `~/.local/bin`）→ `PATH` → `$HOME/.local/bin` → `/usr/local/bin` → `/usr/bin`。greetd 或干净会话环境里 `~/.local/bin` 不在 `PATH` 时也能找到 `azs`。
+- 找到时记录解析出的 `azs` 路径；找不到时把所有查找过的路径写入 stderr 和 `/tmp/azc.log`。
+- 复核内置鼠标箭头：位图本身是朝左上的标准箭头，白底黑边；pixman 直接写 ARGB 像素，EGL/GLESv2 用纯色矩形按行绘制，坐标从左上角换算，没有纹理上传、Y 翻转或通道顺序问题。本次未改光标绘制。
+- 新增单元测试：同目录查找、`$HOME/.local/bin` 查找、未找到时的查找路径记录。
+
 ## 0.1.1 — 2026-12-26
 
 真机（RTX 4060 + greetd/AZG）测试后的修复。
