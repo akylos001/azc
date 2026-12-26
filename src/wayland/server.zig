@@ -1,0 +1,2166 @@
+//! AZC Wayland display server (libwayland-server).
+//!
+//! Implements: wl_compositor, wl_surface, wl_region, wl_shm (+pool/buffer),
+//! wl_seat (+pointer/keyboard), wl_output, wl_data_device_manager (clipboard),
+//! xdg_wm_base (xdg_surface, xdg_toplevel, xdg_popup, xdg_positioner) and
+//! zwlr_layer_shell_v1 (zwlr_layer_surface_v1).
+//!
+//! Client mistakes never crash the compositor: protocol violations are
+//! reported with wl_resource_post_error (which disconnects only that client)
+//! and all object lifetimes are driven by libwayland destroy listeners.
+const std = @import("std");
+const c = @import("c");
+
+const Point = struct { x: i32, y: i32 };
+const log = @import("../core/log.zig");
+const config_mod = @import("../config/config.zig");
+const ws_mod = @import("../workspace/workspace.zig");
+const window = @import("../window/window.zig");
+const backend_mod = @import("../backend/backend.zig");
+const software = @import("../renderer/software.zig");
+const damage_mod = @import("../renderer/damage.zig");
+const keymap_mod = @import("../input/keymap.zig");
+const input_mod = @import("../input/input.zig");
+const session = @import("../session/session.zig");
+
+pub const Rect = window.Rect;
+
+const Role = enum { none, toplevel, popup, layer, cursor, subsurface_like };
+
+pub const Buffer = struct {
+    resource: *c.wl_resource,
+    server: *Server,
+};
+
+pub const Surface = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    client: *c.wl_client,
+    role: Role = .none,
+    role_object_alive: bool = false,
+
+    pending_buffer: ?*c.wl_resource = null,
+    pending_attached: bool = false,
+    buffer: ?*c.wl_resource = null,
+
+    callbacks: std.ArrayList(*c.wl_resource) = .empty,
+
+    pixels: ?[]u8 = null,
+    buf_w: i32 = 0,
+    buf_h: i32 = 0,
+    opaque_format: bool = true,
+    mapped: bool = false,
+
+    xdg: ?*XdgSurface = null,
+    layer: ?*LayerSurface = null,
+    popup: ?*Popup = null,
+
+    win_id: window.WindowId = 0,
+
+    fn deinit(self: *Surface) void {
+        const gpa = self.server.gpa;
+        if (self.pixels) |p| gpa.free(p);
+        self.callbacks.deinit(gpa);
+    }
+};
+
+pub const XdgSurface = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    surface: *Surface,
+    configured: bool = false,
+    configure_sent: bool = false,
+    acked: bool = false,
+    toplevel: ?*Toplevel = null,
+    popup: ?*Popup = null,
+    last_serial: u32 = 0,
+    geom: Rect = .{},
+};
+
+pub const Toplevel = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    xdg: *XdgSurface,
+    title: [128]u8 = @splat(0),
+    app_id: [128]u8 = @splat(0),
+    mapped_in_wm: bool = false,
+    last_sent: Rect = .{ .w = -1, .h = -1 },
+    last_state_bits: u32 = 0xffff_ffff,
+    pending_fullscreen: ?bool = null,
+    minimized_requested: bool = false,
+};
+
+pub const Popup = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    xdg: *XdgSurface,
+    parent: ?*Surface = null,
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    configured: bool = false,
+};
+
+pub const LayerSurface = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    surface: *Surface,
+    output_index: usize = 0,
+    layer: u32 = 0,
+    pending_layer: u32 = 0,
+    anchor: u32 = 0,
+    exclusive_zone: i32 = 0,
+    exclusive_edge: u32 = 0,
+    margin: [4]i32 = .{ 0, 0, 0, 0 }, // top right bottom left
+    desired_w: u32 = 0,
+    desired_h: u32 = 0,
+    keyboard: u32 = 0,
+    configured: bool = false,
+    acked: bool = false,
+    closed: bool = false,
+    rect: Rect = .{},
+    last_w: u32 = 0,
+    last_h: u32 = 0,
+    namespace: [64]u8 = @splat(0),
+};
+
+const SeatClient = struct {
+    pointers: std.ArrayList(*c.wl_resource) = .empty,
+    keyboards: std.ArrayList(*c.wl_resource) = .empty,
+};
+
+const DataSource = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    mimes: std.ArrayList([]u8) = .empty,
+};
+
+const DataOffer = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    source: ?*DataSource,
+};
+
+const DataDevice = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    client: *c.wl_client,
+};
+
+const OutputResource = struct {
+    resource: *c.wl_resource,
+    index: usize,
+};
+
+pub const Child = struct {
+    pid: c.pid_t,
+};
+
+pub const Server = struct {
+    gpa: std.mem.Allocator,
+    display: *c.wl_display,
+    loop: *c.wl_event_loop,
+    socket_name: [:0]u8,
+    cfg: *config_mod.Config,
+    backend: *backend_mod.Backend,
+    mode: session.Mode,
+    wm: ws_mod.Manager,
+
+    surfaces: std.ArrayList(*Surface) = .empty,
+    layers: std.ArrayList(*LayerSurface) = .empty,
+    popups: std.ArrayList(*Popup) = .empty,
+    output_resources: std.ArrayList(OutputResource) = .empty,
+    pointers: std.ArrayList(*c.wl_resource) = .empty,
+    keyboards: std.ArrayList(*c.wl_resource) = .empty,
+    data_devices: std.ArrayList(*DataDevice) = .empty,
+
+    selection: ?*DataSource = null,
+    next_window_id: window.WindowId = 1,
+
+    keymap: keymap_mod.Keymap,
+    keymap_fd: c_int = -1,
+    keymap_size: usize = 0,
+
+    pointer_x: f64 = 0,
+    pointer_y: f64 = 0,
+    pointer_focus: ?*Surface = null,
+    keyboard_focus: ?*Surface = null,
+    button_grab: ?*Surface = null,
+
+    damage: damage_mod.DamageTracker = .{},
+    placements: std.ArrayList(window.Placement) = .empty,
+    needs_render: bool = true,
+    running: bool = true,
+    frames: u64 = 0,
+
+    children: std.ArrayList(c.pid_t) = .empty,
+
+    pub fn create(gpa: std.mem.Allocator, cfg: *config_mod.Config, be: *backend_mod.Backend, mode: session.Mode, socket: ?[]const u8) !*Server {
+        const display = c.wl_display_create() orelse return error.DisplayCreateFailed;
+        const self = try gpa.create(Server);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .display = display,
+            .loop = c.wl_display_get_event_loop(display).?,
+            .socket_name = undefined,
+            .cfg = cfg,
+            .backend = be,
+            .mode = mode,
+            .wm = ws_mod.Manager.init(gpa, .{
+                .gaps = cfg.gaps,
+                .border = cfg.border_width,
+                .default_column_width = cfg.default_column_width,
+                .workspace_count = cfg.workspace_count,
+            }),
+            .keymap = try keymap_mod.Keymap.init(gpa, cfg.keyboard_layout, cfg.keyboard_variant, cfg.keyboard_options),
+        };
+        g_server = self;
+
+        // Outputs -> window manager
+        var i: usize = 0;
+        while (i < be.outputCount()) : (i += 1) {
+            const info = be.outputInfo(i);
+            try self.wm.addOutput(info.id, info.nameSlice(), info.rect());
+        }
+
+        try self.createKeymapFd();
+
+        const d = display;
+        _ = c.wl_global_create(d, &c.wl_compositor_interface, 5, self, bindCompositor) orelse return error.GlobalFailed;
+        if (c.wl_display_init_shm(d) != 0) return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.wl_seat_interface, 7, self, bindSeat) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.wl_data_device_manager_interface, 3, self, bindDataDeviceManager) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.xdg_wm_base_interface, 6, self, bindXdgWmBase) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.zwlr_layer_shell_v1_interface, 4, self, bindLayerShell) orelse return error.GlobalFailed;
+
+        if (socket) |name| {
+            const z = try gpa.dupeSentinel(u8, name, 0);
+            defer gpa.free(z);
+            if (c.wl_display_add_socket(d, z.ptr) != 0) {
+                log.err("cannot bind Wayland socket '{s}' (already in use or XDG_RUNTIME_DIR not writable)", .{name});
+                return error.SocketFailed;
+            }
+            self.socket_name = try gpa.dupeSentinel(u8, name, 0);
+        } else {
+            const n = c.wl_display_add_socket_auto(d) orelse {
+                log.err("cannot create Wayland socket (check XDG_RUNTIME_DIR)", .{});
+                return error.SocketFailed;
+            };
+            self.socket_name = try gpa.dupeSentinel(u8, std.mem.span(n), 0);
+        }
+        _ = c.setenv("WAYLAND_DISPLAY", self.socket_name.ptr, 1);
+        log.info("Wayland display '{s}' ready ({s} mode)", .{ self.socket_name, mode.name() });
+        return self;
+    }
+
+    fn createKeymapFd(self: *Server) !void {
+        const text = self.keymap.text orelse return error.NoKeymap;
+        const fd = @as(c_int, @intCast(std.os.linux.memfd_create("azc-keymap", 1)));
+        if (fd < 0) return error.MemfdFailed;
+        const size = text.len + 1;
+        var written: usize = 0;
+        while (written < size) {
+            const n = c.write(fd, text.ptr + written, size - written);
+            if (n <= 0) return error.MemfdFailed;
+            written += @intCast(n);
+        }
+        self.keymap_fd = fd;
+        self.keymap_size = size;
+    }
+
+    pub fn destroy(self: *Server) void {
+        for (self.children.items) |pid| _ = c.kill(-pid, c.SIGTERM);
+        // Destroy clients first so that all resources are released cleanly.
+        c.wl_display_destroy_clients(self.display);
+        c.wl_display_destroy(self.display);
+        self.wm.deinit();
+        self.surfaces.deinit(self.gpa);
+        self.layers.deinit(self.gpa);
+        self.popups.deinit(self.gpa);
+        self.output_resources.deinit(self.gpa);
+        self.pointers.deinit(self.gpa);
+        self.keyboards.deinit(self.gpa);
+        self.data_devices.deinit(self.gpa);
+        self.placements.deinit(self.gpa);
+        self.children.deinit(self.gpa);
+        self.keymap.deinit();
+        if (self.keymap_fd >= 0) _ = c.close(self.keymap_fd);
+        self.gpa.free(self.socket_name);
+        const gpa = self.gpa;
+        gpa.destroy(self);
+        g_server = null;
+    }
+
+    // ---------------------------------------------------------------- utils
+
+    pub fn nowMs() u32 {
+        var ts: c.struct_timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+        const ms: u64 = @as(u64, @intCast(ts.tv_sec)) * 1000 + @as(u64, @intCast(ts.tv_nsec)) / 1_000_000;
+        return @truncate(ms);
+    }
+
+    pub fn spawn(self: *Server, cmd: []const u8) void {
+        const z = self.gpa.dupeSentinel(u8, cmd, 0) catch return;
+        defer self.gpa.free(z);
+        const pid = c.fork();
+        if (pid < 0) {
+            log.err("fork failed for '{s}'", .{cmd});
+            return;
+        }
+        if (pid == 0) {
+            _ = c.setsid();
+            _ = c.setenv("WAYLAND_DISPLAY", self.socket_name.ptr, 1);
+            _ = c.unsetenv("DISPLAY");
+            const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", z.ptr };
+            _ = c.execvp("/bin/sh", @ptrCast(@constCast(&argv)));
+            c._exit(127);
+        }
+        self.children.append(self.gpa, pid) catch {};
+        log.info("spawned '{s}' (pid {d}) on WAYLAND_DISPLAY={s}", .{ cmd, pid, self.socket_name });
+    }
+
+    pub fn requestQuit(self: *Server) void {
+        self.running = false;
+    }
+
+    fn surfaceFromResource(r: ?*c.wl_resource) ?*Surface {
+        const res = r orelse return null;
+        const data = c.wl_resource_get_user_data(res) orelse return null;
+        return @ptrCast(@alignCast(data));
+    }
+
+    fn findSurfaceById(self: *Server, id: window.WindowId) ?*Surface {
+        for (self.surfaces.items) |s| if (s.win_id == id and s.role == .toplevel) return s;
+        return null;
+    }
+
+    // ------------------------------------------------------------- rendering
+
+    pub fn scheduleRender(self: *Server) void {
+        self.needs_render = true;
+    }
+
+    fn outputIndexForLayer(self: *Server, l: *LayerSurface) usize {
+        _ = self;
+        return l.output_index;
+    }
+
+    /// Recompute exclusive zones for each output from mapped layer surfaces.
+    fn updateReserved(self: *Server) void {
+        var oi: usize = 0;
+        while (oi < self.backend.outputCount()) : (oi += 1) {
+            var reserved = [4]i32{ 0, 0, 0, 0 };
+            for (self.layers.items) |l| {
+                if (l.output_index != oi or !l.surface.mapped or l.exclusive_zone <= 0) continue;
+                const edge = exclusiveEdge(l) orelse continue;
+                const amount = l.exclusive_zone + switch (edge) {
+                    0 => l.margin[3],
+                    1 => l.margin[0],
+                    2 => l.margin[1],
+                    else => l.margin[2],
+                };
+                if (amount > reserved[edge]) reserved[edge] = amount;
+            }
+            const info = self.backend.outputInfo(oi);
+            self.wm.setReserved(info.id, reserved);
+        }
+    }
+
+    fn layerArea(self: *Server, oi: usize) Rect {
+        // Non-exclusive layers (-1) cover the full output; others use the usable area.
+        const info = self.backend.outputInfo(oi);
+        return .{ .w = info.width, .h = info.height };
+    }
+
+    fn arrangeLayer(self: *Server, l: *LayerSurface) void {
+        const oi = l.output_index;
+        const out = self.layerArea(oi);
+        var area = out;
+        if (l.exclusive_zone >= 0) {
+            if (self.wm.outputIndexById(self.backend.outputInfo(oi).id)) |mi| {
+                area = self.wm.outputs.items[mi].usable();
+            }
+        }
+        const bw = l.surface.buf_w;
+        const bh = l.surface.buf_h;
+        var w: i32 = @intCast(l.desired_w);
+        var h: i32 = @intCast(l.desired_h);
+        const a = l.anchor;
+        const left = a & anchor_left != 0;
+        const right = a & anchor_right != 0;
+        const top = a & anchor_top != 0;
+        const bottom = a & anchor_bottom != 0;
+        if (w == 0) w = if (left and right) area.w - l.margin[3] - l.margin[1] else bw;
+        if (h == 0) h = if (top and bottom) area.h - l.margin[0] - l.margin[2] else bh;
+        var x: i32 = undefined;
+        var y: i32 = undefined;
+        if (left and !right) {
+            x = area.x + l.margin[3];
+        } else if (right and !left) {
+            x = area.x + area.w - w - l.margin[1];
+        } else {
+            x = area.x + @divFloor(area.w - w, 2);
+        }
+        if (top and !bottom) {
+            y = area.y + l.margin[0];
+        } else if (bottom and !top) {
+            y = area.y + area.h - h - l.margin[2];
+        } else {
+            y = area.y + @divFloor(area.h - h, 2);
+        }
+        l.rect = .{ .x = x, .y = y, .w = @max(w, 0), .h = @max(h, 0) };
+    }
+
+    fn sendLayerConfigureIfNeeded(self: *Server, l: *LayerSurface) void {
+        if (l.closed) return;
+        self.arrangeLayer(l);
+        const w: u32 = @intCast(@max(l.rect.w, 1));
+        const h: u32 = @intCast(@max(l.rect.h, 1));
+        if (!l.configured or w != l.last_w or h != l.last_h) {
+            const serial = c.wl_display_next_serial(self.display);
+            c.zwlr_layer_surface_v1_send_configure(l.resource, serial, w, h);
+            l.configured = true;
+            l.last_w = w;
+            l.last_h = h;
+        }
+    }
+
+    fn toplevelStates(self: *Server, p: window.Placement, buf: *c.wl_array) void {
+        c.wl_array_init(buf);
+        var states: [3]u32 = undefined;
+        var n: usize = 0;
+        if (p.focused and self.mode == .session or p.focused) {
+            states[n] = c.XDG_TOPLEVEL_STATE_ACTIVATED;
+            n += 1;
+        }
+        if (p.fullscreen) {
+            states[n] = c.XDG_TOPLEVEL_STATE_FULLSCREEN;
+            n += 1;
+        }
+        if (!p.floating and !p.fullscreen) {
+            states[n] = c.XDG_TOPLEVEL_STATE_TILED_LEFT;
+            n += 1;
+            states[n] = c.XDG_TOPLEVEL_STATE_TILED_RIGHT;
+            n += 1;
+        }
+        for (states[0..n]) |s| {
+            const slot = c.wl_array_add(buf, @sizeOf(u32)) orelse break;
+            const ptr: *u32 = @ptrCast(@alignCast(slot));
+            ptr.* = s;
+        }
+    }
+
+    /// Send xdg_toplevel configure events for changed sizes / focus.
+    fn configureToplevels(self: *Server) void {
+        var oi: usize = 0;
+        while (oi < self.backend.outputCount()) : (oi += 1) {
+            self.wm.arrange(oi, &self.placements) catch return;
+            for (self.placements.items) |p| {
+                const s = self.findSurfaceById(p.id) orelse continue;
+                const xdg = s.xdg orelse continue;
+                const tl = xdg.toplevel orelse continue;
+                var bits: u32 = 0;
+                if (p.focused) bits |= 1;
+                if (p.fullscreen) bits |= 2;
+                if (p.floating) bits |= 4;
+                if (tl.last_sent.w == p.content_w and tl.last_sent.h == p.content_h and tl.last_state_bits == bits and xdg.configure_sent) continue;
+                var states: c.wl_array = undefined;
+                self.toplevelStates(p, &states);
+                const w: i32 = if (p.floating and !p.fullscreen) 0 else p.content_w;
+                const h: i32 = if (p.floating and !p.fullscreen) 0 else p.content_h;
+                c.xdg_toplevel_send_configure(tl.resource, w, h, &states);
+                c.wl_array_release(&states);
+                const serial = c.wl_display_next_serial(self.display);
+                c.xdg_surface_send_configure(xdg.resource, serial);
+                xdg.last_serial = serial;
+                xdg.configure_sent = true;
+                tl.last_sent = .{ .w = p.content_w, .h = p.content_h };
+                tl.last_state_bits = bits;
+            }
+        }
+    }
+
+    fn drawSurfaceSoftware(r: *software.SoftwareRenderer, s: *Surface, x: i32, y: i32, w: i32, h: i32) void {
+        const px = s.pixels orelse return;
+        if (s.buf_w <= 0 or s.buf_h <= 0) return;
+        r.blit(.{
+            .data = px.ptr,
+            .width = s.buf_w,
+            .height = s.buf_h,
+            .stride = s.buf_w * 4,
+            .opaque_format = s.opaque_format,
+        }, x, y, if (w > 0) w else s.buf_w, if (h > 0) h else s.buf_h);
+    }
+
+    fn composeSoftware(self: *Server, r: *software.SoftwareRenderer, oi: usize) void {
+        r.clear(self.cfg.background);
+        const border = self.cfg.border_width;
+        // background layer
+        for ([_]u32{ 0, 1 }) |layer_id| {
+            for (self.layers.items) |l| {
+                if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
+                self.arrangeLayer(l);
+                drawSurfaceSoftware(r, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+            }
+        }
+        // windows
+        self.wm.arrange(oi, &self.placements) catch {};
+        for (self.placements.items) |p| {
+            if (!p.visible) continue;
+            const s = self.findSurfaceById(p.id) orelse continue;
+            if (!p.fullscreen and border > 0) {
+                const color: u32 = if (p.focused) 0xff89b4fa else 0xff45475a;
+                r.fillRect(.{ .x = p.rect.x - border, .y = p.rect.y - border, .w = p.rect.w + 2 * border, .h = p.rect.h + 2 * border }, color);
+            }
+            if (s.mapped) {
+                drawSurfaceSoftware(r, s, p.rect.x, p.rect.y, p.rect.w, p.rect.h);
+            } else {
+                r.fillRect(p.rect, 0xff313244);
+            }
+        }
+        // popups (above windows)
+        for (self.popups.items) |pp| {
+            const s = pp.xdg.surface;
+            if (!s.mapped) continue;
+            const pos = self.popupPosition(pp);
+            drawSurfaceSoftware(r, s, pos.x, pos.y, s.buf_w, s.buf_h);
+        }
+        for ([_]u32{ 2, 3 }) |layer_id| {
+            for (self.layers.items) |l| {
+                if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
+                self.arrangeLayer(l);
+                drawSurfaceSoftware(r, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+            }
+        }
+    }
+
+    fn popupPosition(self: *Server, pp: *Popup) Point {
+        var base = Rect{};
+        if (pp.parent) |parent| {
+            if (parent.layer) |l| base = l.rect;
+            if (parent.popup) |p2| {
+                const b2 = self.popupPosition(p2);
+                base = .{ .x = b2.x, .y = b2.y };
+            }
+        }
+        return .{ .x = base.x + pp.x, .y = base.y + pp.y };
+    }
+
+    fn sendFrameCallbacks(self: *Server) void {
+        const t = nowMs();
+        for (self.surfaces.items) |s| {
+            for (s.callbacks.items) |cb| {
+                c.wl_callback_send_done(cb, t);
+                c.wl_resource_destroy(cb);
+            }
+            s.callbacks.clearRetainingCapacity();
+        }
+    }
+
+    pub fn render(self: *Server) void {
+        if (!self.needs_render) return;
+        self.needs_render = false;
+        self.updateReserved();
+        self.configureToplevels();
+        for (self.layers.items) |l| self.sendLayerConfigureIfNeeded(l);
+
+        switch (self.backend.*) {
+            .headless => |*h| {
+                self.composeSoftware(&h.renderer, 0);
+                h.present();
+            },
+            .drm => |*d| {
+                if (d.active and !d.anyFlipPending()) {
+                    var oi: usize = 0;
+                    while (oi < d.output_count) : (oi += 1) {
+                        const o = &d.outputs[oi];
+                        if (!o.active) continue;
+                        if (d.use_gl) {
+                            if (d.renderer) |*g| {
+                                _ = c.eglMakeCurrent(g.display, o.egl_surface, o.egl_surface, g.context);
+                                g.width = o.info.width;
+                                g.height = o.info.height;
+                                self.composeGl(g, oi);
+                                _ = g.swap();
+                            }
+                        } else if (o.sw) |*sw| {
+                            self.composeSoftware(sw, oi);
+                        }
+                        d.presentOutput(oi);
+                    }
+                }
+            },
+        }
+        self.frames += 1;
+        self.sendFrameCallbacks();
+        c.wl_display_flush_clients(self.display);
+    }
+
+    fn drawSurfaceGl(g: *@import("../renderer/gles.zig").GlesRenderer, s: *Surface, x: i32, y: i32, w: i32, h: i32) void {
+        const px = s.pixels orelse return;
+        if (s.buf_w <= 0 or s.buf_h <= 0) return;
+        const tex = @import("../renderer/gles.zig").GlesRenderer.createTexture();
+        defer @import("../renderer/gles.zig").GlesRenderer.destroyTexture(tex);
+        @import("../renderer/gles.zig").GlesRenderer.uploadShm(tex, .{
+            .data = px.ptr,
+            .width = s.buf_w,
+            .height = s.buf_h,
+            .stride = s.buf_w * 4,
+            .opaque_format = s.opaque_format,
+        });
+        g.drawTexture(tex, x, y, if (w > 0) w else s.buf_w, if (h > 0) h else s.buf_h);
+    }
+
+    fn composeGl(self: *Server, g: *@import("../renderer/gles.zig").GlesRenderer, oi: usize) void {
+        g.begin(self.cfg.background);
+        const border = self.cfg.border_width;
+        for ([_]u32{ 0, 1 }) |layer_id| {
+            for (self.layers.items) |l| {
+                if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
+                self.arrangeLayer(l);
+                drawSurfaceGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+            }
+        }
+        self.wm.arrange(oi, &self.placements) catch {};
+        for (self.placements.items) |p| {
+            if (!p.visible) continue;
+            const s = self.findSurfaceById(p.id) orelse continue;
+            if (!p.fullscreen and border > 0) {
+                g.drawRect(p.rect.x - border, p.rect.y - border, p.rect.w + 2 * border, p.rect.h + 2 * border, if (p.focused) 0xff89b4fa else 0xff45475a);
+            }
+            if (s.mapped) drawSurfaceGl(g, s, p.rect.x, p.rect.y, p.rect.w, p.rect.h) else g.drawRect(p.rect.x, p.rect.y, p.rect.w, p.rect.h, 0xff313244);
+        }
+        for (self.popups.items) |pp| {
+            const s = pp.xdg.surface;
+            if (!s.mapped) continue;
+            const pos = self.popupPosition(pp);
+            drawSurfaceGl(g, s, pos.x, pos.y, s.buf_w, s.buf_h);
+        }
+        for ([_]u32{ 2, 3 }) |layer_id| {
+            for (self.layers.items) |l| {
+                if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
+                self.arrangeLayer(l);
+                drawSurfaceGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ focus/input
+
+    fn focusedSurface(self: *Server) ?*Surface {
+        // Exclusive layer keyboard focus wins (top/overlay layers).
+        var best: ?*LayerSurface = null;
+        for (self.layers.items) |l| {
+            if (!l.surface.mapped or l.keyboard != 1 or l.layer < 2) continue;
+            if (best == null or l.layer >= best.?.layer) best = l;
+        }
+        if (best) |b| return b.surface;
+        if (self.mode == .greeter) {
+            // Greeter: prefer an on-demand interactive layer, then any toplevel.
+            for (self.layers.items) |l| if (l.surface.mapped and l.keyboard == 2) return l.surface;
+        }
+        const id = self.wm.focusedWindow() orelse {
+            for (self.layers.items) |l| if (l.surface.mapped and l.keyboard == 2) return l.surface;
+            return null;
+        };
+        const s = self.findSurfaceById(id) orelse return null;
+        return s;
+    }
+
+    fn keyboardOf(res: *c.wl_resource) bool {
+        return c.wl_resource_instance_of(res, &c.wl_keyboard_interface, &keyboard_impl) != 0;
+    }
+
+    pub fn updateKeyboardFocus(self: *Server) void {
+        const target = self.focusedSurface();
+        if (target == self.keyboard_focus) return;
+        const serial = c.wl_display_next_serial(self.display);
+        if (self.keyboard_focus) |old| {
+            for (self.keyboards.items) |k| {
+                if (c.wl_resource_get_client(k) == old.client) c.wl_keyboard_send_leave(k, serial, old.resource);
+            }
+        }
+        self.keyboard_focus = target;
+        if (target) |t| {
+            var keys: c.wl_array = undefined;
+            c.wl_array_init(&keys);
+            for (self.keyboards.items) |k| {
+                if (c.wl_resource_get_client(k) == t.client) c.wl_keyboard_send_enter(k, serial, t.resource, &keys);
+            }
+            c.wl_array_release(&keys);
+        }
+        self.scheduleRender();
+    }
+
+    fn sendModifiers(self: *Server, k: *c.wl_resource) void {
+        const m = self.keymap.mods();
+        c.wl_keyboard_send_modifiers(k, c.wl_display_next_serial(self.display), m.depressed, m.latched, m.locked, m.group);
+    }
+
+    pub fn handleKey(self: *Server, evdev_key: u32, pressed: bool) void {
+        self.keymap.update(evdev_key, pressed);
+        if (pressed) {
+            if (self.keymap.matchBind(self.cfg.binds.items, evdev_key)) |action| {
+                self.runAction(action);
+                return;
+            }
+        }
+        const t = self.keyboard_focus orelse return;
+        const serial = c.wl_display_next_serial(self.display);
+        for (self.keyboards.items) |k| {
+            if (c.wl_resource_get_client(k) == t.client) {
+                c.wl_keyboard_send_key(k, serial, nowMs(), evdev_key, if (pressed) 1 else 0);
+                self.sendModifiers(k);
+            }
+        }
+    }
+
+    pub fn runAction(self: *Server, action: config_mod.Action) void {
+        switch (action) {
+            .spawn => |cmd| self.spawn(cmd),
+            .close => {
+                if (self.wm.focusedWindow()) |id| {
+                    if (self.findSurfaceById(id)) |s| {
+                        if (s.xdg) |x| if (x.toplevel) |tl| c.xdg_toplevel_send_close(tl.resource);
+                    }
+                }
+            },
+            .quit => self.requestQuit(),
+            .focus_left => self.wm.focusDirection(.left),
+            .focus_right => self.wm.focusDirection(.right),
+            .focus_up => self.wm.focusDirection(.up),
+            .focus_down => self.wm.focusDirection(.down),
+            .move_left => self.wm.moveDirection(.left),
+            .move_right => self.wm.moveDirection(.right),
+            .move_up => self.wm.moveDirection(.up),
+            .move_down => self.wm.moveDirection(.down),
+            .resize_grow => self.wm.resizeFocused(80),
+            .resize_shrink => self.wm.resizeFocused(-80),
+            .fullscreen => self.wm.toggleFullscreen(),
+            .toggle_floating => self.wm.toggleFloating(),
+            .workspace_next => self.wm.workspaceNext(),
+            .workspace_prev => self.wm.workspacePrev(),
+            .workspace => |n| self.wm.switchWorkspace(n),
+            .move_to_workspace => |n| self.wm.moveFocusedToWorkspace(n),
+            .focus_output_next => self.wm.focusNextOutput(),
+        }
+        self.scheduleRender();
+        self.updateKeyboardFocus();
+    }
+
+    const Hit = struct { surface: *Surface, x: i32, y: i32 };
+
+    fn surfaceAt(self: *Server, px: i32, py: i32) ?Hit {
+        // top-most first: overlay, top, popups, windows, bottom, background
+        var i = self.layers.items.len;
+        for ([_]u32{ 3, 2 }) |lid| {
+            i = self.layers.items.len;
+            while (i > 0) {
+                i -= 1;
+                const l = self.layers.items[i];
+                if (l.layer == lid and l.surface.mapped and l.rect.contains(px, py)) return .{ .surface = l.surface, .x = l.rect.x, .y = l.rect.y };
+            }
+        }
+        i = self.popups.items.len;
+        while (i > 0) {
+            i -= 1;
+            const pp = self.popups.items[i];
+            const s = pp.xdg.surface;
+            if (!s.mapped) continue;
+            const pos = self.popupPosition(pp);
+            if ((Rect{ .x = pos.x, .y = pos.y, .w = s.buf_w, .h = s.buf_h }).contains(px, py)) return .{ .surface = s, .x = pos.x, .y = pos.y };
+        }
+        const oi: usize = 0;
+        if (self.wm.windowAt(oi, px, py, &self.placements)) |id| {
+            for (self.placements.items) |p| {
+                if (p.id == id) {
+                    if (self.findSurfaceById(id)) |s| return .{ .surface = s, .x = p.rect.x, .y = p.rect.y };
+                }
+            }
+        }
+        for ([_]u32{ 1, 0 }) |lid| {
+            i = self.layers.items.len;
+            while (i > 0) {
+                i -= 1;
+                const l = self.layers.items[i];
+                if (l.layer == lid and l.surface.mapped and l.rect.contains(px, py)) return .{ .surface = l.surface, .x = l.rect.x, .y = l.rect.y };
+            }
+        }
+        return null;
+    }
+
+    fn fixed(v: f64) c.wl_fixed_t {
+        return c.wl_fixed_from_double(v);
+    }
+
+    pub fn pointerMotion(self: *Server, x: f64, y: f64) void {
+        const info = self.backend.outputInfo(0);
+        self.pointer_x = std.math.clamp(x, 0, @as(f64, @floatFromInt(info.width - 1)));
+        self.pointer_y = std.math.clamp(y, 0, @as(f64, @floatFromInt(info.height - 1)));
+        const px: i32 = @intFromFloat(self.pointer_x);
+        const py: i32 = @intFromFloat(self.pointer_y);
+        const hit = if (self.button_grab) |g| Hit{ .surface = g, .x = 0, .y = 0 } else self.surfaceAt(px, py);
+        const serial = c.wl_display_next_serial(self.display);
+        if (hit == null or hit.?.surface != self.pointer_focus) {
+            if (self.pointer_focus) |old| {
+                for (self.pointers.items) |p| {
+                    if (c.wl_resource_get_client(p) == old.client) {
+                        c.wl_pointer_send_leave(p, serial, old.resource);
+                        if (c.wl_resource_get_version(p) >= 5) c.wl_pointer_send_frame(p);
+                    }
+                }
+            }
+            self.pointer_focus = if (hit) |h| h.surface else null;
+            if (hit) |h| {
+                for (self.pointers.items) |p| {
+                    if (c.wl_resource_get_client(p) == h.surface.client) {
+                        c.wl_pointer_send_enter(p, serial, h.surface.resource, fixed(self.pointer_x - @as(f64, @floatFromInt(h.x))), fixed(self.pointer_y - @as(f64, @floatFromInt(h.y))));
+                        if (c.wl_resource_get_version(p) >= 5) c.wl_pointer_send_frame(p);
+                    }
+                }
+            }
+            return;
+        }
+        if (hit) |h| {
+            const origin = self.surfaceOrigin(h.surface);
+            for (self.pointers.items) |p| {
+                if (c.wl_resource_get_client(p) == h.surface.client) {
+                    c.wl_pointer_send_motion(p, nowMs(), fixed(self.pointer_x - @as(f64, @floatFromInt(origin.x))), fixed(self.pointer_y - @as(f64, @floatFromInt(origin.y))));
+                    if (c.wl_resource_get_version(p) >= 5) c.wl_pointer_send_frame(p);
+                }
+            }
+        }
+    }
+
+    fn surfaceOrigin(self: *Server, s: *Surface) Point {
+        if (s.layer) |l| return .{ .x = l.rect.x, .y = l.rect.y };
+        if (s.popup) |pp| return self.popupPosition(pp);
+        if (s.role == .toplevel) {
+            self.wm.arrange(0, &self.placements) catch {};
+            for (self.placements.items) |p| if (p.id == s.win_id) return .{ .x = p.rect.x, .y = p.rect.y };
+        }
+        return .{ .x = 0, .y = 0 };
+    }
+
+    pub fn pointerButton(self: *Server, button: u32, pressed: bool) void {
+        const px: i32 = @intFromFloat(self.pointer_x);
+        const py: i32 = @intFromFloat(self.pointer_y);
+        if (pressed) {
+            if (self.surfaceAt(px, py)) |h| {
+                if (h.surface.role == .toplevel) _ = self.wm.focusWindow(h.surface.win_id);
+                self.button_grab = h.surface;
+            }
+        }
+        if (self.pointer_focus) |f| {
+            const serial = c.wl_display_next_serial(self.display);
+            for (self.pointers.items) |p| {
+                if (c.wl_resource_get_client(p) == f.client) {
+                    c.wl_pointer_send_button(p, serial, nowMs(), button, if (pressed) 1 else 0);
+                    if (c.wl_resource_get_version(p) >= 5) c.wl_pointer_send_frame(p);
+                }
+            }
+        }
+        if (!pressed) self.button_grab = null;
+        self.updateKeyboardFocus();
+        self.scheduleRender();
+    }
+
+    pub fn pointerAxis(self: *Server, axis: u32, value: f64) void {
+        const f = self.pointer_focus orelse return;
+        for (self.pointers.items) |p| {
+            if (c.wl_resource_get_client(p) == f.client) {
+                c.wl_pointer_send_axis(p, nowMs(), axis, fixed(value));
+                if (c.wl_resource_get_version(p) >= 5) c.wl_pointer_send_frame(p);
+            }
+        }
+    }
+
+    pub fn processInput(self: *Server) void {
+        const d = switch (self.backend.*) {
+            .drm => |*d| d,
+            else => return,
+        };
+        const in = if (d.input) |*i| i else return;
+        in.dispatch();
+        while (in.nextEvent()) |ev| {
+            defer c.libinput_event_destroy(ev);
+            switch (input_mod.classify(ev)) {
+                .device_added => {
+                    const dev = c.libinput_event_get_device(ev);
+                    const name = c.libinput_device_get_name(dev);
+                    log.info("input: device added: {s}", .{if (name != null) std.mem.span(@as([*:0]const u8, @ptrCast(name))) else "?"});
+                },
+                .key => {
+                    const k = c.libinput_event_get_keyboard_event(ev);
+                    const key = c.libinput_event_keyboard_get_key(k);
+                    const pressed = c.libinput_event_keyboard_get_key_state(k) == c.LIBINPUT_KEY_STATE_PRESSED;
+                    self.handleKey(key, pressed);
+                },
+                .motion => {
+                    const p = c.libinput_event_get_pointer_event(ev);
+                    self.pointerMotion(self.pointer_x + c.libinput_event_pointer_get_dx(p), self.pointer_y + c.libinput_event_pointer_get_dy(p));
+                },
+                .motion_absolute => {
+                    const p = c.libinput_event_get_pointer_event(ev);
+                    const info = self.backend.outputInfo(0);
+                    self.pointerMotion(
+                        c.libinput_event_pointer_get_absolute_x_transformed(p, @intCast(info.width)),
+                        c.libinput_event_pointer_get_absolute_y_transformed(p, @intCast(info.height)),
+                    );
+                },
+                .button => {
+                    const p = c.libinput_event_get_pointer_event(ev);
+                    self.pointerButton(c.libinput_event_pointer_get_button(p), c.libinput_event_pointer_get_button_state(p) == c.LIBINPUT_BUTTON_STATE_PRESSED);
+                },
+                .axis => {
+                    const p = c.libinput_event_get_pointer_event(ev);
+                    if (c.libinput_event_pointer_has_axis(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL) != 0) {
+                        self.pointerAxis(0, c.libinput_event_pointer_get_scroll_value(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL));
+                    }
+                    if (c.libinput_event_pointer_has_axis(p, c.LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL) != 0) {
+                        self.pointerAxis(1, c.libinput_event_pointer_get_scroll_value(p, c.LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL));
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+};
+
+var g_server: ?*Server = null;
+
+const anchor_top: u32 = 1;
+const anchor_bottom: u32 = 2;
+const anchor_left: u32 = 4;
+const anchor_right: u32 = 8;
+
+fn exclusiveEdge(l: *LayerSurface) ?usize {
+    if (l.exclusive_edge != 0) {
+        return switch (l.exclusive_edge) {
+            anchor_left => 0,
+            anchor_top => 1,
+            anchor_right => 2,
+            anchor_bottom => 3,
+            else => null,
+        };
+    }
+    const a = l.anchor;
+    const horiz = a & (anchor_left | anchor_right);
+    const vert = a & (anchor_top | anchor_bottom);
+    if (vert == anchor_top and horiz != anchor_left and horiz != anchor_right) return 1;
+    if (vert == anchor_bottom and horiz != anchor_left and horiz != anchor_right) return 3;
+    if (horiz == anchor_left and vert != anchor_top and vert != anchor_bottom) return 0;
+    if (horiz == anchor_right and vert != anchor_top and vert != anchor_bottom) return 2;
+    // anchored to one edge only
+    if (a == anchor_top) return 1;
+    if (a == anchor_bottom) return 3;
+    if (a == anchor_left) return 0;
+    if (a == anchor_right) return 2;
+    return null;
+}
+
+fn serverOf(data: ?*anyopaque) *Server {
+    return @ptrCast(@alignCast(data.?));
+}
+
+fn cast(comptime T: type, data: ?*anyopaque) *T {
+    return @ptrCast(@alignCast(data.?));
+}
+
+fn removePtr(comptime T: type, list: *std.ArrayList(T), item: T) void {
+    for (list.items, 0..) |x, i| {
+        if (x == item) {
+            _ = list.orderedRemove(i);
+            return;
+        }
+    }
+}
+
+// =============================================================== wl_compositor
+
+fn regionDestroy(client: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    _ = client;
+    c.wl_resource_destroy(resource);
+}
+fn regionAdd(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
+fn regionSubtract(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
+
+const region_impl = c.struct_wl_region_interface{
+    .destroy = regionDestroy,
+    .add = regionAdd,
+    .subtract = regionSubtract,
+};
+
+fn compositorCreateSurface(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.wl_surface_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const s = server.gpa.create(Surface) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    s.* = .{ .server = server, .resource = res, .client = client.? };
+    server.surfaces.append(server.gpa, s) catch {
+        server.gpa.destroy(s);
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &surface_impl, s, surfaceDestroyed);
+}
+
+fn compositorCreateRegion(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.wl_region_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &region_impl, null, null);
+}
+
+const compositor_impl = c.struct_wl_compositor_interface{
+    .create_surface = compositorCreateSurface,
+    .create_region = compositorCreateRegion,
+};
+
+fn bindCompositor(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.wl_compositor_interface, @intCast(@min(version, 5)), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &compositor_impl, data, null);
+}
+
+// ================================================================== wl_surface
+
+fn surfaceDestroyReq(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+
+fn surfaceAttach(_: ?*c.wl_client, resource: ?*c.wl_resource, buffer: ?*c.wl_resource, _: i32, _: i32) callconv(.c) void {
+    const s = cast(Surface, c.wl_resource_get_user_data(resource));
+    s.pending_buffer = buffer;
+    s.pending_attached = true;
+}
+
+fn surfaceDamage(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
+fn surfaceDamageBuffer(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
+
+fn callbackDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const s = cast(Surface, c.wl_resource_get_user_data(resource));
+    removePtr(*c.wl_resource, &s.callbacks, resource.?);
+}
+
+fn surfaceFrame(client: ?*c.wl_client, resource: ?*c.wl_resource, callback: u32) callconv(.c) void {
+    const s = cast(Surface, c.wl_resource_get_user_data(resource));
+    const cb = c.wl_resource_create(client, &c.wl_callback_interface, 1, callback) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(cb, null, s, callbackDestroyed);
+    s.callbacks.append(s.server.gpa, cb) catch {
+        c.wl_resource_destroy(cb);
+        return;
+    };
+    s.server.scheduleRender();
+}
+
+fn surfaceSetOpaqueRegion(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource) callconv(.c) void {}
+fn surfaceSetInputRegion(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource) callconv(.c) void {}
+fn surfaceSetBufferTransform(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32) callconv(.c) void {}
+fn surfaceSetBufferScale(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32) callconv(.c) void {}
+fn surfaceOffset(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32, _: i32) callconv(.c) void {}
+
+fn releaseBuffer(b: ?*c.wl_resource) void {
+    if (b) |buf| {
+        if (c.wl_shm_buffer_get(buf) != null or true) c.wl_buffer_send_release(buf);
+    }
+}
+
+fn copyBuffer(s: *Surface, buf: *c.wl_resource) void {
+    const shm = c.wl_shm_buffer_get(buf);
+    if (shm == null) {
+        log.warn("client attached a non-shm buffer; ignored (linux-dmabuf not yet supported)", .{});
+        return;
+    }
+    const w = c.wl_shm_buffer_get_width(shm);
+    const h = c.wl_shm_buffer_get_height(shm);
+    const stride = c.wl_shm_buffer_get_stride(shm);
+    const format = c.wl_shm_buffer_get_format(shm);
+    if (w <= 0 or h <= 0 or w > 16384 or h > 16384 or stride < w * 4) return;
+    const data = c.wl_shm_buffer_get_data(shm) orelse return;
+    const size: usize = @intCast(w * h * 4);
+    if (s.pixels == null or s.pixels.?.len != size) {
+        if (s.pixels) |p| s.server.gpa.free(p);
+        s.pixels = s.server.gpa.alloc(u8, size) catch {
+            s.pixels = null;
+            return;
+        };
+    }
+    c.wl_shm_buffer_begin_access(shm);
+    const src: [*]const u8 = @ptrCast(data);
+    var y: i32 = 0;
+    while (y < h) : (y += 1) {
+        const so: usize = @intCast(y * stride);
+        const do: usize = @intCast(y * w * 4);
+        @memcpy(s.pixels.?[do..][0..@intCast(w * 4)], src[so..][0..@intCast(w * 4)]);
+    }
+    c.wl_shm_buffer_end_access(shm);
+    s.buf_w = w;
+    s.buf_h = h;
+    s.opaque_format = format == c.WL_SHM_FORMAT_XRGB8888;
+}
+
+fn surfaceCommit(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    const s = cast(Surface, c.wl_resource_get_user_data(resource));
+    const server = s.server;
+    if (s.pending_attached) {
+        s.pending_attached = false;
+        const new_buf = s.pending_buffer;
+        s.pending_buffer = null;
+        if (new_buf) |nb| {
+            copyBuffer(s, nb);
+            releaseBuffer(nb);
+            s.mapped = s.pixels != null;
+        } else {
+            s.mapped = false;
+        }
+        s.buffer = null;
+    }
+
+    role_switch: switch (s.role) {
+        .toplevel => {
+            const xdg = s.xdg orelse break :role_switch;
+            const tl = xdg.toplevel orelse break :role_switch;
+            if (!xdg.configure_sent) {
+                // initial commit: register with the window manager and configure
+                if (!tl.mapped_in_wm) {
+                    s.win_id = server.next_window_id;
+                    server.next_window_id += 1;
+                    server.wm.addWindow(s.win_id) catch {};
+                    tl.mapped_in_wm = true;
+                    if (tl.pending_fullscreen) |fs| server.wm.setFullscreen(s.win_id, fs);
+                }
+                server.updateReserved();
+                server.configureToplevels();
+                server.scheduleRender();
+                break :role_switch;
+            }
+            if (!s.mapped and tl.mapped_in_wm) {
+                // unmapped: keep managed but invisible
+            }
+        },
+        .popup => {
+            const xdg = s.xdg orelse break :role_switch;
+            const pp = xdg.popup orelse break :role_switch;
+            if (!pp.configured) {
+                pp.configured = true;
+                c.xdg_popup_send_configure(pp.resource, pp.x, pp.y, @max(pp.w, 1), @max(pp.h, 1));
+                c.xdg_surface_send_configure(xdg.resource, c.wl_display_next_serial(server.display));
+            }
+        },
+        .layer => {
+            const l = s.layer orelse break :role_switch;
+            if (!l.configured) {
+                server.updateReserved();
+                server.sendLayerConfigureIfNeeded(l);
+                break :role_switch;
+            }
+        },
+        else => {},
+    }
+    server.scheduleRender();
+    server.updateKeyboardFocus();
+}
+
+const surface_impl = c.struct_wl_surface_interface{
+    .destroy = surfaceDestroyReq,
+    .attach = surfaceAttach,
+    .damage = surfaceDamage,
+    .frame = surfaceFrame,
+    .set_opaque_region = surfaceSetOpaqueRegion,
+    .set_input_region = surfaceSetInputRegion,
+    .commit = surfaceCommit,
+    .set_buffer_transform = surfaceSetBufferTransform,
+    .set_buffer_scale = surfaceSetBufferScale,
+    .damage_buffer = surfaceDamageBuffer,
+    .offset = surfaceOffset,
+};
+
+fn surfaceDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const s = cast(Surface, c.wl_resource_get_user_data(resource));
+    const server = s.server;
+    if (s.role == .toplevel and s.xdg != null) {
+        if (s.xdg.?.toplevel) |tl| {
+            if (tl.mapped_in_wm) server.wm.removeWindow(s.win_id);
+            tl.mapped_in_wm = false;
+        }
+    }
+    if (server.pointer_focus == s) server.pointer_focus = null;
+    if (server.button_grab == s) server.button_grab = null;
+    if (server.keyboard_focus == s) server.keyboard_focus = null;
+    for (s.callbacks.items) |cb| c.wl_resource_set_destructor(cb, null);
+    removePtr(*Surface, &server.surfaces, s);
+    s.deinit();
+    server.gpa.destroy(s);
+    server.scheduleRender();
+    server.updateKeyboardFocus();
+}
+
+// ====================================================================== wl_shm
+// wl_shm (pools and buffers) is provided by libwayland itself via
+// wl_display_init_shm(); AZC only reads buffers through wl_shm_buffer_get().
+
+// ===================================================================== wl_seat
+
+fn pointerSetCursor(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32, _: ?*c.wl_resource, _: i32, _: i32) callconv(.c) void {}
+fn pointerRelease(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+const pointer_impl = c.struct_wl_pointer_interface{
+    .set_cursor = pointerSetCursor,
+    .release = pointerRelease,
+};
+fn pointerDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const server = g_server orelse return;
+    removePtr(*c.wl_resource, &server.pointers, resource.?);
+}
+
+fn keyboardRelease(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+const keyboard_impl = c.struct_wl_keyboard_interface{ .release = keyboardRelease };
+fn keyboardDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const server = g_server orelse return;
+    removePtr(*c.wl_resource, &server.keyboards, resource.?);
+}
+
+fn touchRelease(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+const touch_impl = c.struct_wl_touch_interface{ .release = touchRelease };
+
+fn seatGetPointer(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.wl_pointer_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &pointer_impl, server, pointerDestroyed);
+    server.pointers.append(server.gpa, res) catch {};
+}
+
+fn seatGetKeyboard(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const version = c.wl_resource_get_version(resource);
+    const res = c.wl_resource_create(client, &c.wl_keyboard_interface, version, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &keyboard_impl, server, keyboardDestroyed);
+    server.keyboards.append(server.gpa, res) catch {};
+    if (server.keymap_fd >= 0) {
+        c.wl_keyboard_send_keymap(res, c.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, server.keymap_fd, @intCast(server.keymap_size));
+    }
+    if (version >= 4) c.wl_keyboard_send_repeat_info(res, server.cfg.repeat_rate, server.cfg.repeat_delay);
+    if (server.keyboard_focus) |f| {
+        if (f.client == client.?) {
+            var keys: c.wl_array = undefined;
+            c.wl_array_init(&keys);
+            c.wl_keyboard_send_enter(res, c.wl_display_next_serial(server.display), f.resource, &keys);
+            c.wl_array_release(&keys);
+        }
+    }
+}
+
+fn seatGetTouch(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.wl_touch_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &touch_impl, null, null);
+}
+
+fn seatReleaseReq(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+
+const seat_impl = c.struct_wl_seat_interface{
+    .get_pointer = seatGetPointer,
+    .get_keyboard = seatGetKeyboard,
+    .get_touch = seatGetTouch,
+    .release = seatReleaseReq,
+};
+
+fn bindSeat(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const v = @min(version, 7);
+    const res = c.wl_resource_create(client, &c.wl_seat_interface, @intCast(v), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &seat_impl, data, null);
+    c.wl_seat_send_capabilities(res, c.WL_SEAT_CAPABILITY_POINTER | c.WL_SEAT_CAPABILITY_KEYBOARD);
+    if (v >= 2) c.wl_seat_send_name(res, "seat0");
+}
+
+// =================================================================== wl_output
+
+fn outputRelease(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+const output_impl = c.struct_wl_output_interface{ .release = outputRelease };
+
+fn outputDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const server = g_server orelse return;
+    for (server.output_resources.items, 0..) |o, i| {
+        if (o.resource == resource.?) {
+            _ = server.output_resources.orderedRemove(i);
+            return;
+        }
+    }
+}
+
+fn bindOutput(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const server = serverOf(data);
+    const v = @min(version, 4);
+    const res = c.wl_resource_create(client, &c.wl_output_interface, @intCast(v), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    // The global is shared; each output is a separate global in a full implementation.
+    // AZC advertises one wl_output global per output (see createOutputGlobals).
+    const index: usize = @intCast(@intFromPtr(data) & 0); // placeholder, replaced below
+    _ = index;
+    const oi = output_bind_index;
+    c.wl_resource_set_implementation(res, &output_impl, server, outputDestroyed);
+    server.output_resources.append(server.gpa, .{ .resource = res, .index = oi }) catch {};
+    const info = server.backend.outputInfo(@min(oi, server.backend.outputCount() - 1));
+    c.wl_output_send_geometry(res, info.x, info.y, info.phys_w, info.phys_h, c.WL_OUTPUT_SUBPIXEL_UNKNOWN, "AZRNOS", info.nameSlice().ptr, c.WL_OUTPUT_TRANSFORM_NORMAL);
+    c.wl_output_send_mode(res, c.WL_OUTPUT_MODE_CURRENT | c.WL_OUTPUT_MODE_PREFERRED, info.width, info.height, info.refresh_mhz);
+    if (v >= 2) {
+        c.wl_output_send_scale(res, info.scale);
+        c.wl_output_send_done(res);
+    }
+    if (v >= 4) {
+        c.wl_output_send_name(res, info.nameSlice().ptr);
+        c.wl_output_send_description(res, "AZRNOS output");
+    }
+}
+
+var output_bind_index: usize = 0;
+
+// ====================================================== wl_data_device_manager
+
+fn dataSourceOffer(_: ?*c.wl_client, resource: ?*c.wl_resource, mime: [*c]const u8) callconv(.c) void {
+    const src = cast(DataSource, c.wl_resource_get_user_data(resource));
+    if (mime == null or src.mimes.items.len > 256) return;
+    const dup = src.server.gpa.dupe(u8, std.mem.span(@as([*:0]const u8, @ptrCast(mime)))) catch return;
+    src.mimes.append(src.server.gpa, dup) catch src.server.gpa.free(dup);
+}
+fn dataSourceDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+fn dataSourceSetActions(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+const data_source_impl = c.struct_wl_data_source_interface{
+    .offer = dataSourceOffer,
+    .destroy = dataSourceDestroy,
+    .set_actions = dataSourceSetActions,
+};
+fn dataSourceDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const src = cast(DataSource, c.wl_resource_get_user_data(resource));
+    const server = src.server;
+    if (server.selection == src) server.selection = null;
+    for (src.mimes.items) |m| server.gpa.free(m);
+    src.mimes.deinit(server.gpa);
+    server.gpa.destroy(src);
+}
+
+fn dataOfferAccept(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32, _: [*c]const u8) callconv(.c) void {}
+fn dataOfferReceive(_: ?*c.wl_client, resource: ?*c.wl_resource, mime: [*c]const u8, fd: i32) callconv(.c) void {
+    const offer = cast(DataOffer, c.wl_resource_get_user_data(resource));
+    if (offer.source) |src| {
+        // Ask the source to write into fd; the source closes nothing, we close our copy.
+        c.wl_data_source_send_send(src.resource, mime, fd);
+    }
+    _ = c.close(fd);
+}
+fn dataOfferDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+fn dataOfferFinish(_: ?*c.wl_client, _: ?*c.wl_resource) callconv(.c) void {}
+fn dataOfferSetActions(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32, _: u32) callconv(.c) void {}
+const data_offer_impl = c.struct_wl_data_offer_interface{
+    .accept = dataOfferAccept,
+    .receive = dataOfferReceive,
+    .destroy = dataOfferDestroy,
+    .finish = dataOfferFinish,
+    .set_actions = dataOfferSetActions,
+};
+fn dataOfferDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const offer = cast(DataOffer, c.wl_resource_get_user_data(resource));
+    offer.server.gpa.destroy(offer);
+}
+
+fn sendSelectionTo(server: *Server, dev: *DataDevice) void {
+    const version = c.wl_resource_get_version(dev.resource);
+    const src = server.selection orelse {
+        c.wl_data_device_send_selection(dev.resource, null);
+        return;
+    };
+    const offer_res = c.wl_resource_create(dev.client, &c.wl_data_offer_interface, version, 0) orelse return;
+    const offer = server.gpa.create(DataOffer) catch {
+        c.wl_resource_destroy(offer_res);
+        return;
+    };
+    offer.* = .{ .server = server, .resource = offer_res, .source = src };
+    c.wl_resource_set_implementation(offer_res, &data_offer_impl, offer, dataOfferDestroyed);
+    c.wl_data_device_send_data_offer(dev.resource, offer_res);
+    for (src.mimes.items) |m| {
+        const z = server.gpa.dupeSentinel(u8, m, 0) catch continue;
+        defer server.gpa.free(z);
+        c.wl_data_offer_send_offer(offer_res, z.ptr);
+    }
+    c.wl_data_device_send_selection(dev.resource, offer_res);
+}
+
+fn dataDeviceStartDrag(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource, _: ?*c.wl_resource, _: ?*c.wl_resource, _: u32) callconv(.c) void {
+    // Drag and drop is accepted but not yet acted upon.
+}
+
+fn dataDeviceSetSelection(_: ?*c.wl_client, resource: ?*c.wl_resource, source: ?*c.wl_resource, _: u32) callconv(.c) void {
+    const dev = cast(DataDevice, c.wl_resource_get_user_data(resource));
+    const server = dev.server;
+    const old = server.selection;
+    var new_src: ?*DataSource = null;
+    if (source) |s| {
+        if (c.wl_resource_instance_of(s, &c.wl_data_source_interface, &data_source_impl) != 0) {
+            new_src = cast(DataSource, c.wl_resource_get_user_data(s));
+        }
+    }
+    if (old != null and old != new_src) c.wl_data_source_send_cancelled(old.?.resource);
+    server.selection = new_src;
+    // Only the focused client receives the selection.
+    const focus = server.keyboard_focus;
+    for (server.data_devices.items) |d| {
+        if (focus != null and d.client == focus.?.client) sendSelectionTo(server, d);
+    }
+}
+
+fn dataDeviceRelease(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+const data_device_impl = c.struct_wl_data_device_interface{
+    .start_drag = dataDeviceStartDrag,
+    .set_selection = dataDeviceSetSelection,
+    .release = dataDeviceRelease,
+};
+fn dataDeviceDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const dev = cast(DataDevice, c.wl_resource_get_user_data(resource));
+    const server = dev.server;
+    removePtr(*DataDevice, &server.data_devices, dev);
+    server.gpa.destroy(dev);
+}
+
+fn ddmCreateDataSource(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.wl_data_source_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const src = server.gpa.create(DataSource) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    src.* = .{ .server = server, .resource = res };
+    c.wl_resource_set_implementation(res, &data_source_impl, src, dataSourceDestroyed);
+}
+
+fn ddmGetDataDevice(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, _: ?*c.wl_resource) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.wl_data_device_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const dev = server.gpa.create(DataDevice) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    dev.* = .{ .server = server, .resource = res, .client = client.? };
+    c.wl_resource_set_implementation(res, &data_device_impl, dev, dataDeviceDestroyed);
+    server.data_devices.append(server.gpa, dev) catch {};
+}
+
+const ddm_impl = c.struct_wl_data_device_manager_interface{
+    .create_data_source = ddmCreateDataSource,
+    .get_data_device = ddmGetDataDevice,
+};
+
+fn bindDataDeviceManager(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.wl_data_device_manager_interface, @intCast(@min(version, 3)), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &ddm_impl, data, null);
+}
+
+// ================================================================= xdg_wm_base
+
+const Positioner = struct {
+    w: i32 = 1,
+    h: i32 = 1,
+    anchor_rect: Rect = .{},
+    off_x: i32 = 0,
+    off_y: i32 = 0,
+};
+
+fn positionerDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+fn positionerSetSize(_: ?*c.wl_client, resource: ?*c.wl_resource, w: i32, h: i32) callconv(.c) void {
+    const p = cast(Positioner, c.wl_resource_get_user_data(resource));
+    if (w <= 0 or h <= 0) {
+        c.wl_resource_post_error(resource, c.XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid positioner size");
+        return;
+    }
+    p.w = w;
+    p.h = h;
+}
+fn positionerSetAnchorRect(_: ?*c.wl_client, resource: ?*c.wl_resource, x: i32, y: i32, w: i32, h: i32) callconv(.c) void {
+    const p = cast(Positioner, c.wl_resource_get_user_data(resource));
+    if (w < 0 or h < 0) {
+        c.wl_resource_post_error(resource, c.XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid anchor rect");
+        return;
+    }
+    p.anchor_rect = .{ .x = x, .y = y, .w = w, .h = h };
+}
+fn positionerSetAnchor(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+fn positionerSetGravity(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+fn positionerSetConstraint(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+fn positionerSetOffset(_: ?*c.wl_client, resource: ?*c.wl_resource, x: i32, y: i32) callconv(.c) void {
+    const p = cast(Positioner, c.wl_resource_get_user_data(resource));
+    p.off_x = x;
+    p.off_y = y;
+}
+fn positionerSetReactive(_: ?*c.wl_client, _: ?*c.wl_resource) callconv(.c) void {}
+fn positionerSetParentSize(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32, _: i32) callconv(.c) void {}
+fn positionerSetParentConfigure(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+
+const positioner_impl = c.struct_xdg_positioner_interface{
+    .destroy = positionerDestroy,
+    .set_size = positionerSetSize,
+    .set_anchor_rect = positionerSetAnchorRect,
+    .set_anchor = positionerSetAnchor,
+    .set_gravity = positionerSetGravity,
+    .set_constraint_adjustment = positionerSetConstraint,
+    .set_offset = positionerSetOffset,
+    .set_reactive = positionerSetReactive,
+    .set_parent_size = positionerSetParentSize,
+    .set_parent_configure = positionerSetParentConfigure,
+};
+fn positionerDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const p = cast(Positioner, c.wl_resource_get_user_data(resource));
+    if (g_server) |s| s.gpa.destroy(p);
+}
+
+fn wmBaseDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+
+fn wmBaseCreatePositioner(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.xdg_positioner_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const p = server.gpa.create(Positioner) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    p.* = .{};
+    c.wl_resource_set_implementation(res, &positioner_impl, p, positionerDestroyed);
+}
+
+fn wmBaseGetXdgSurface(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, surface_res: ?*c.wl_resource) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const s = Server.surfaceFromResource(surface_res) orelse {
+        c.wl_resource_post_error(resource, c.XDG_WM_BASE_ERROR_ROLE, "invalid surface");
+        return;
+    };
+    if (s.role != .none or s.xdg != null) {
+        c.wl_resource_post_error(resource, c.XDG_WM_BASE_ERROR_ROLE, "surface already has a role");
+        return;
+    }
+    if (s.mapped) {
+        c.wl_resource_post_error(resource, c.XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE, "surface already has a buffer");
+        return;
+    }
+    const res = c.wl_resource_create(client, &c.xdg_surface_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const xdg = server.gpa.create(XdgSurface) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    xdg.* = .{ .server = server, .resource = res, .surface = s };
+    s.xdg = xdg;
+    s.role = .subsurface_like; // xdg_surface without a role object yet
+    s.role_object_alive = true;
+    c.wl_resource_set_implementation(res, &xdg_surface_impl, xdg, xdgSurfaceDestroyed);
+}
+
+fn wmBasePong(_: ?*c.wl_client, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+
+const wm_base_impl = c.struct_xdg_wm_base_interface{
+    .destroy = wmBaseDestroy,
+    .create_positioner = wmBaseCreatePositioner,
+    .get_xdg_surface = wmBaseGetXdgSurface,
+    .pong = wmBasePong,
+};
+
+fn bindXdgWmBase(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.xdg_wm_base_interface, @intCast(@min(version, 6)), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &wm_base_impl, data, null);
+}
+
+// ================================================================= xdg_surface
+
+fn xdgSurfaceDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    const xdg = cast(XdgSurface, c.wl_resource_get_user_data(resource));
+    if (xdg.toplevel != null or xdg.popup != null) {
+        c.wl_resource_post_error(resource, c.XDG_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, "xdg_surface destroyed before its role object");
+        return;
+    }
+    c.wl_resource_destroy(resource);
+}
+
+fn xdgSurfaceGetToplevel(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const xdg = cast(XdgSurface, c.wl_resource_get_user_data(resource));
+    const server = xdg.server;
+    if (xdg.toplevel != null or xdg.popup != null) {
+        c.wl_resource_post_error(resource, c.XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "xdg_surface already has a role object");
+        return;
+    }
+    const res = c.wl_resource_create(client, &c.xdg_toplevel_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const tl = server.gpa.create(Toplevel) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    tl.* = .{ .server = server, .resource = res, .xdg = xdg };
+    xdg.toplevel = tl;
+    xdg.surface.role = .toplevel;
+    c.wl_resource_set_implementation(res, &toplevel_impl, tl, toplevelDestroyed);
+}
+
+fn createPopup(client: ?*c.wl_client, xdg: *XdgSurface, id: u32, parent_surface: ?*Surface, positioner_res: ?*c.wl_resource) void {
+    const server = xdg.server;
+    if (xdg.toplevel != null or xdg.popup != null) {
+        c.wl_resource_post_error(xdg.resource, c.XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "xdg_surface already has a role object");
+        return;
+    }
+    const res = c.wl_resource_create(client, &c.xdg_popup_interface, c.wl_resource_get_version(xdg.resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const pp = server.gpa.create(Popup) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    pp.* = .{ .server = server, .resource = res, .xdg = xdg, .parent = parent_surface };
+    if (positioner_res) |pr| {
+        if (c.wl_resource_instance_of(pr, &c.xdg_positioner_interface, &positioner_impl) != 0) {
+            const p = cast(Positioner, c.wl_resource_get_user_data(pr));
+            pp.x = p.anchor_rect.x + p.anchor_rect.w + p.off_x;
+            pp.y = p.anchor_rect.y + p.off_y;
+            pp.w = p.w;
+            pp.h = p.h;
+        }
+    }
+    xdg.popup = pp;
+    xdg.surface.role = .popup;
+    xdg.surface.popup = pp;
+    server.popups.append(server.gpa, pp) catch {};
+    c.wl_resource_set_implementation(res, &popup_impl, pp, popupDestroyed);
+}
+
+fn xdgSurfaceGetPopup(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, parent: ?*c.wl_resource, positioner: ?*c.wl_resource) callconv(.c) void {
+    const xdg = cast(XdgSurface, c.wl_resource_get_user_data(resource));
+    var parent_surface: ?*Surface = null;
+    if (parent) |p| {
+        if (c.wl_resource_instance_of(p, &c.xdg_surface_interface, &xdg_surface_impl) != 0) {
+            parent_surface = cast(XdgSurface, c.wl_resource_get_user_data(p)).surface;
+        }
+    }
+    createPopup(client, xdg, id, parent_surface, positioner);
+}
+
+fn xdgSurfaceSetWindowGeometry(_: ?*c.wl_client, resource: ?*c.wl_resource, x: i32, y: i32, w: i32, h: i32) callconv(.c) void {
+    const xdg = cast(XdgSurface, c.wl_resource_get_user_data(resource));
+    if (w <= 0 or h <= 0) return; // ignore invalid geometry rather than killing the client
+    xdg.geom = .{ .x = x, .y = y, .w = w, .h = h };
+}
+
+fn xdgSurfaceAckConfigure(_: ?*c.wl_client, resource: ?*c.wl_resource, _: u32) callconv(.c) void {
+    const xdg = cast(XdgSurface, c.wl_resource_get_user_data(resource));
+    xdg.acked = true;
+    xdg.configured = true;
+}
+
+const xdg_surface_impl = c.struct_xdg_surface_interface{
+    .destroy = xdgSurfaceDestroy,
+    .get_toplevel = xdgSurfaceGetToplevel,
+    .get_popup = xdgSurfaceGetPopup,
+    .set_window_geometry = xdgSurfaceSetWindowGeometry,
+    .ack_configure = xdgSurfaceAckConfigure,
+};
+
+fn xdgSurfaceDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const xdg = cast(XdgSurface, c.wl_resource_get_user_data(resource));
+    const server = xdg.server;
+    // The wl_surface may already be destroyed; check it is still alive.
+    for (server.surfaces.items) |s| {
+        if (s == xdg.surface) {
+            s.xdg = null;
+            break;
+        }
+    }
+    server.gpa.destroy(xdg);
+}
+
+// ================================================================ xdg_toplevel
+
+fn toplevelDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+fn toplevelSetParent(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource) callconv(.c) void {}
+fn copyStr(dst: []u8, src: [*c]const u8) void {
+    if (src == null) return;
+    const s = std.mem.span(@as([*:0]const u8, @ptrCast(src)));
+    const n = @min(s.len, dst.len - 1);
+    @memcpy(dst[0..n], s[0..n]);
+    dst[n] = 0;
+}
+fn toplevelSetTitle(_: ?*c.wl_client, resource: ?*c.wl_resource, title: [*c]const u8) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    copyStr(&tl.title, title);
+}
+fn toplevelSetAppId(_: ?*c.wl_client, resource: ?*c.wl_resource, app_id: [*c]const u8) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    copyStr(&tl.app_id, app_id);
+}
+fn toplevelShowWindowMenu(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource, _: u32, _: i32, _: i32) callconv(.c) void {}
+fn toplevelMove(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+fn toplevelResize(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource, _: u32, _: u32) callconv(.c) void {}
+fn toplevelSetMaxSize(_: ?*c.wl_client, resource: ?*c.wl_resource, w: i32, h: i32) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    const s = tl.xdg.surface;
+    if (tl.mapped_in_wm) if (tl.server.wm.windowPtr(s.win_id)) |wp| {
+        wp.max_w = @max(w, 0);
+        wp.max_h = @max(h, 0);
+    };
+}
+fn toplevelSetMinSize(_: ?*c.wl_client, resource: ?*c.wl_resource, w: i32, h: i32) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    const s = tl.xdg.surface;
+    if (tl.mapped_in_wm) if (tl.server.wm.windowPtr(s.win_id)) |wp| {
+        wp.min_w = @max(w, 0);
+        wp.min_h = @max(h, 0);
+    };
+}
+fn toplevelSetMaximized(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    tl.last_state_bits = 0xffff_ffff; // force reconfigure
+    tl.server.scheduleRender();
+}
+fn toplevelUnsetMaximized(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    tl.last_state_bits = 0xffff_ffff;
+    tl.server.scheduleRender();
+}
+fn toplevelSetFullscreen(_: ?*c.wl_client, resource: ?*c.wl_resource, _: ?*c.wl_resource) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    const s = tl.xdg.surface;
+    if (tl.mapped_in_wm) tl.server.wm.setFullscreen(s.win_id, true) else tl.pending_fullscreen = true;
+    tl.server.scheduleRender();
+}
+fn toplevelUnsetFullscreen(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    const s = tl.xdg.surface;
+    if (tl.mapped_in_wm) tl.server.wm.setFullscreen(s.win_id, false) else tl.pending_fullscreen = false;
+    tl.server.scheduleRender();
+}
+fn toplevelSetMinimized(_: ?*c.wl_client, _: ?*c.wl_resource) callconv(.c) void {}
+
+const toplevel_impl = c.struct_xdg_toplevel_interface{
+    .destroy = toplevelDestroy,
+    .set_parent = toplevelSetParent,
+    .set_title = toplevelSetTitle,
+    .set_app_id = toplevelSetAppId,
+    .show_window_menu = toplevelShowWindowMenu,
+    .move = toplevelMove,
+    .resize = toplevelResize,
+    .set_max_size = toplevelSetMaxSize,
+    .set_min_size = toplevelSetMinSize,
+    .set_maximized = toplevelSetMaximized,
+    .unset_maximized = toplevelUnsetMaximized,
+    .set_fullscreen = toplevelSetFullscreen,
+    .unset_fullscreen = toplevelUnsetFullscreen,
+    .set_minimized = toplevelSetMinimized,
+};
+
+fn toplevelDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const tl = cast(Toplevel, c.wl_resource_get_user_data(resource));
+    const server = tl.server;
+    const s = tl.xdg.surface;
+    if (tl.mapped_in_wm) {
+        // surface may already be gone; removeWindow is idempotent
+        server.wm.removeWindow(s.win_id);
+        tl.mapped_in_wm = false;
+    }
+    tl.xdg.toplevel = null;
+    server.gpa.destroy(tl);
+    server.scheduleRender();
+    server.updateKeyboardFocus();
+}
+
+// =================================================================== xdg_popup
+
+fn popupDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+fn popupGrab(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource, _: u32) callconv(.c) void {}
+fn popupReposition(_: ?*c.wl_client, resource: ?*c.wl_resource, positioner: ?*c.wl_resource, token: u32) callconv(.c) void {
+    const pp = cast(Popup, c.wl_resource_get_user_data(resource));
+    if (positioner) |pr| {
+        if (c.wl_resource_instance_of(pr, &c.xdg_positioner_interface, &positioner_impl) != 0) {
+            const p = cast(Positioner, c.wl_resource_get_user_data(pr));
+            pp.x = p.anchor_rect.x + p.anchor_rect.w + p.off_x;
+            pp.y = p.anchor_rect.y + p.off_y;
+            pp.w = p.w;
+            pp.h = p.h;
+        }
+    }
+    if (c.wl_resource_get_version(resource) >= 3) c.xdg_popup_send_repositioned(resource, token);
+    c.xdg_popup_send_configure(resource, pp.x, pp.y, @max(pp.w, 1), @max(pp.h, 1));
+    c.xdg_surface_send_configure(pp.xdg.resource, c.wl_display_next_serial(pp.server.display));
+    pp.server.scheduleRender();
+}
+const popup_impl = c.struct_xdg_popup_interface{
+    .destroy = popupDestroy,
+    .grab = popupGrab,
+    .reposition = popupReposition,
+};
+fn popupDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const pp = cast(Popup, c.wl_resource_get_user_data(resource));
+    const server = pp.server;
+    removePtr(*Popup, &server.popups, pp);
+    pp.xdg.popup = null;
+    for (server.surfaces.items) |s| if (s == pp.xdg.surface) {
+        s.popup = null;
+    };
+    server.gpa.destroy(pp);
+    server.scheduleRender();
+}
+
+// ======================================================== zwlr_layer_shell_v1
+
+fn layerShellGetLayerSurface(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, surface_res: ?*c.wl_resource, output_res: ?*c.wl_resource, layer: u32, namespace: [*c]const u8) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const s = Server.surfaceFromResource(surface_res) orelse {
+        c.wl_resource_post_error(resource, c.ZWLR_LAYER_SHELL_V1_ERROR_ROLE, "invalid surface");
+        return;
+    };
+    if (s.role != .none) {
+        c.wl_resource_post_error(resource, c.ZWLR_LAYER_SHELL_V1_ERROR_ROLE, "surface already has a role");
+        return;
+    }
+    if (layer > 3) {
+        c.wl_resource_post_error(resource, c.ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, "invalid layer");
+        return;
+    }
+    var oi: usize = 0;
+    if (output_res) |ores| {
+        for (server.output_resources.items) |o| if (o.resource == ores) {
+            oi = o.index;
+        };
+    }
+    if (oi >= server.backend.outputCount()) oi = 0;
+    const res = c.wl_resource_create(client, &c.zwlr_layer_surface_v1_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const l = server.gpa.create(LayerSurface) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    l.* = .{ .server = server, .resource = res, .surface = s, .output_index = oi, .layer = layer, .pending_layer = layer };
+    copyStr(&l.namespace, namespace);
+    s.role = .layer;
+    s.layer = l;
+    server.layers.append(server.gpa, l) catch {};
+    c.wl_resource_set_implementation(res, &layer_surface_impl, l, layerSurfaceDestroyed);
+    log.debug("layer surface created (layer {d})", .{layer});
+}
+
+fn layerShellDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+
+const layer_shell_impl = c.struct_zwlr_layer_shell_v1_interface{
+    .get_layer_surface = layerShellGetLayerSurface,
+    .destroy = layerShellDestroy,
+};
+
+fn bindLayerShell(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.zwlr_layer_shell_v1_interface, @intCast(@min(version, 4)), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &layer_shell_impl, data, null);
+}
+
+fn layerSetSize(_: ?*c.wl_client, resource: ?*c.wl_resource, w: u32, h: u32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    l.desired_w = @min(w, 16384);
+    l.desired_h = @min(h, 16384);
+}
+
+fn layerSetAnchor(_: ?*c.wl_client, resource: ?*c.wl_resource, anchor: u32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    if (anchor & ~@as(u32, 15) != 0) {
+        c.wl_resource_post_error(resource, c.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR, "invalid anchor");
+        return;
+    }
+    l.anchor = anchor;
+}
+
+fn layerSetExclusiveZone(_: ?*c.wl_client, resource: ?*c.wl_resource, zone: i32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    l.exclusive_zone = std.math.clamp(zone, -1, 16384);
+    l.server.scheduleRender();
+}
+
+fn layerSetMargin(_: ?*c.wl_client, resource: ?*c.wl_resource, top: i32, right: i32, bottom: i32, left: i32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    l.margin = .{ top, right, bottom, left };
+}
+
+fn layerSetKeyboard(_: ?*c.wl_client, resource: ?*c.wl_resource, k: u32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    const max: u32 = if (c.wl_resource_get_version(resource) >= 4) 2 else 1;
+    if (k > max) {
+        c.wl_resource_post_error(resource, c.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_KEYBOARD_INTERACTIVITY, "invalid keyboard interactivity");
+        return;
+    }
+    l.keyboard = k;
+    l.server.updateKeyboardFocus();
+}
+
+fn layerGetPopup(_: ?*c.wl_client, resource: ?*c.wl_resource, popup: ?*c.wl_resource) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    if (popup == null) return;
+    const pr = popup.?;
+    if (c.wl_resource_instance_of(pr, &c.xdg_popup_interface, &popup_impl) != 0) {
+        const pp = cast(Popup, c.wl_resource_get_user_data(pr));
+        pp.parent = l.surface;
+    }
+}
+
+fn layerAckConfigure(_: ?*c.wl_client, resource: ?*c.wl_resource, _: u32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    l.acked = true;
+}
+
+fn layerDestroyReq(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+
+fn layerSetLayer(_: ?*c.wl_client, resource: ?*c.wl_resource, layer: u32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    if (layer > 3) {
+        c.wl_resource_post_error(resource, c.ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, "invalid layer");
+        return;
+    }
+    l.layer = layer;
+    l.server.scheduleRender();
+}
+
+fn layerSetExclusiveEdge(_: ?*c.wl_client, resource: ?*c.wl_resource, edge: u32) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    if (edge != 0 and edge != 1 and edge != 2 and edge != 4 and edge != 8) {
+        c.wl_resource_post_error(resource, c.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE, "invalid exclusive edge");
+        return;
+    }
+    l.exclusive_edge = edge;
+    l.server.scheduleRender();
+}
+
+const layer_surface_impl = c.struct_zwlr_layer_surface_v1_interface{
+    .set_size = layerSetSize,
+    .set_anchor = layerSetAnchor,
+    .set_exclusive_zone = layerSetExclusiveZone,
+    .set_margin = layerSetMargin,
+    .set_keyboard_interactivity = layerSetKeyboard,
+    .get_popup = layerGetPopup,
+    .ack_configure = layerAckConfigure,
+    .destroy = layerDestroyReq,
+    .set_layer = layerSetLayer,
+    .set_exclusive_edge = layerSetExclusiveEdge,
+};
+
+fn layerSurfaceDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const l = cast(LayerSurface, c.wl_resource_get_user_data(resource));
+    const server = l.server;
+    removePtr(*LayerSurface, &server.layers, l);
+    for (server.surfaces.items) |s| {
+        if (s == l.surface) {
+            s.layer = null;
+            s.mapped = false;
+        }
+    }
+    if (server.pointer_focus == l.surface) server.pointer_focus = null;
+    if (server.keyboard_focus == l.surface) server.keyboard_focus = null;
+    server.gpa.destroy(l);
+    server.scheduleRender();
+    server.updateKeyboardFocus();
+}
+
+// =================================================================== run loop
+
+fn onSignal(_: c_int, data: ?*anyopaque) callconv(.c) c_int {
+    const server = serverOf(data);
+    log.info("signal received, shutting down", .{});
+    server.running = false;
+    return 0;
+}
+
+fn onTimer(data: ?*anyopaque) callconv(.c) c_int {
+    const server = serverOf(data);
+    server.running = false;
+    return 0;
+}
+
+fn onRenderTimer(data: ?*anyopaque) callconv(.c) c_int {
+    const server = serverOf(data);
+    server.render();
+    _ = c.wl_event_source_timer_update(render_timer, 16);
+    return 0;
+}
+
+var render_timer: ?*c.wl_event_source = null;
+
+fn onDrmFd(_: c_int, _: u32, data: ?*anyopaque) callconv(.c) c_int {
+    const server = serverOf(data);
+    switch (server.backend.*) {
+        .drm => |*d| {
+            d.handleDrmEvents();
+            if (!d.anyFlipPending()) server.scheduleRender();
+        },
+        else => {},
+    }
+    return 0;
+}
+
+fn onSeatFd(_: c_int, _: u32, data: ?*anyopaque) callconv(.c) c_int {
+    const server = serverOf(data);
+    switch (server.backend.*) {
+        .drm => |*d| d.dispatchSeat(),
+        else => {},
+    }
+    return 0;
+}
+
+fn onInputFd(_: c_int, _: u32, data: ?*anyopaque) callconv(.c) c_int {
+    const server = serverOf(data);
+    server.processInput();
+    return 0;
+}
+
+fn reapChildren(server: *Server) void {
+    var i: usize = 0;
+    while (i < server.children.items.len) {
+        var status: c_int = 0;
+        const pid = server.children.items[i];
+        const r = std.c.waitpid(pid, &status, c.WNOHANG);
+        if (r == pid) {
+            log.info("child {d} exited", .{pid});
+            _ = server.children.orderedRemove(i);
+        } else i += 1;
+    }
+}
+
+/// Create one wl_output global per backend output.
+pub fn createOutputGlobals(server: *Server) !void {
+    var i: usize = 0;
+    while (i < server.backend.outputCount()) : (i += 1) {
+        const slot = try server.gpa.create(usize);
+        slot.* = i;
+        _ = c.wl_global_create(server.display, &c.wl_output_interface, 4, slot, bindOutputIndexed) orelse return error.GlobalFailed;
+    }
+}
+
+fn bindOutputIndexed(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const slot = cast(usize, data);
+    output_bind_index = slot.*;
+    bindOutput(client, g_server, version, id);
+}
+
+pub fn run(server: *Server, exit_after_ms: ?u64) void {
+    _ = c.wl_event_loop_add_signal(server.loop, c.SIGTERM, onSignal, server);
+    _ = c.wl_event_loop_add_signal(server.loop, c.SIGINT, onSignal, server);
+    _ = c.signal(c.SIGPIPE, c.SIG_IGN);
+
+    var exit_timer: ?*c.wl_event_source = null;
+    if (exit_after_ms) |ms| {
+        exit_timer = c.wl_event_loop_add_timer(server.loop, onTimer, server);
+        _ = c.wl_event_source_timer_update(exit_timer, @intCast(@min(ms, std.math.maxInt(c_int))));
+    }
+    render_timer = c.wl_event_loop_add_timer(server.loop, onRenderTimer, server);
+    _ = c.wl_event_source_timer_update(render_timer, 16);
+
+    switch (server.backend.*) {
+        .drm => |*d| {
+            _ = c.wl_event_loop_add_fd(server.loop, d.drm_fd, c.WL_EVENT_READABLE, onDrmFd, server);
+            _ = c.wl_event_loop_add_fd(server.loop, d.seatFd(), c.WL_EVENT_READABLE, onSeatFd, server);
+            if (d.input) |*in| _ = c.wl_event_loop_add_fd(server.loop, in.fd(), c.WL_EVENT_READABLE, onInputFd, server);
+            const info = server.backend.outputInfo(0);
+            server.pointer_x = @floatFromInt(@divFloor(info.width, 2));
+            server.pointer_y = @floatFromInt(@divFloor(info.height, 2));
+        },
+        else => {},
+    }
+
+    while (server.running) {
+        c.wl_display_flush_clients(server.display);
+        _ = c.wl_event_loop_dispatch(server.loop, 50);
+        reapChildren(server);
+    }
+    log.info("shutting down after {d} frames", .{server.frames});
+}
+
+test {
+    _ = @import("../renderer/software.zig");
+    _ = @import("../renderer/damage.zig");
+    _ = @import("../input/keymap.zig");
+    _ = @import("../core/cli.zig");
+    _ = @import("../config/config.zig");
+    _ = @import("../workspace/workspace.zig");
+}

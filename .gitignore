@@ -1,0 +1,6 @@
+zig-out/
+.zig-cache/
+zig-cache/
+*.pkg.tar.*
+packaging/arch/pkg/
+packaging/arch/src/
