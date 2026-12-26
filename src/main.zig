@@ -9,7 +9,7 @@ const server_mod = @import("wayland/server.zig");
 const session = @import("session/session.zig");
 const env_mod = @import("session/env.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.2.1";
 
 /// Make sure XDG_RUNTIME_DIR exists (tests / minimal environments).
 fn ensureRuntimeDir(gpa: std.mem.Allocator) void {
@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init) !u8 {
         .greeter => null,
     };
     if (exec_cmd) |cmd| {
-        server.spawn(cmd);
+        if (opts.mode == .session) server.spawnShell(cmd) else server.spawn(cmd);
     } else if (cli_mod.shouldAutostartShell(opts) and cfg.session_exec.len == 0) {
         server.autostartShell();
     }

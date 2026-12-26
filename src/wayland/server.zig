@@ -50,6 +50,9 @@ pub const Surface = struct {
     pixels: ?[]u8 = null,
     buf_w: i32 = 0,
     buf_h: i32 = 0,
+    buffer_scale: i32 = 1,
+    pending_buffer_scale: i32 = 1,
+    entered_output: bool = false,
     opaque_format: bool = true,
     mapped: bool = false,
 
@@ -68,6 +71,14 @@ pub const Surface = struct {
     children: std.ArrayList(*Subsurface) = .empty,
     /// Number of children stacked below this surface.
     below_count: usize = 0,
+
+    pub fn logicalWidth(self: *const Surface) i32 {
+        return @divTrunc(self.buf_w, @max(1, self.buffer_scale));
+    }
+
+    pub fn logicalHeight(self: *const Surface) i32 {
+        return @divTrunc(self.buf_h, @max(1, self.buffer_scale));
+    }
 
     fn deinit(self: *Surface) void {
         const gpa = self.server.gpa;
@@ -250,6 +261,11 @@ pub const Server = struct {
     frames: u64 = 0,
 
     children: std.ArrayList(c.pid_t) = .empty,
+    shell_pid: ?c.pid_t = null,
+    shell_cmd: ?[]u8 = null,
+    shell_started_ms: i64 = 0,
+    shell_restarts: u32 = 0,
+    shell_restart_at_ms: i64 = 0,
 
     pub fn create(gpa: std.mem.Allocator, cfg: *config_mod.Config, be: *backend_mod.Backend, mode: session.Mode, socket: ?[]const u8) !*Server {
         const display = c.wl_display_create() orelse return error.DisplayCreateFailed;
@@ -277,7 +293,7 @@ pub const Server = struct {
         var i: usize = 0;
         while (i < be.outputCount()) : (i += 1) {
             const info = be.outputInfo(i);
-            try self.wm.addOutput(info.id, info.nameSlice(), info.rect());
+            try self.wm.addOutput(info.id, info.nameSlice(), info.logicalRect());
         }
 
         try self.createKeymapFd();
@@ -342,6 +358,7 @@ pub const Server = struct {
         self.keyboards.deinit(self.gpa);
         self.data_devices.deinit(self.gpa);
         self.placements.deinit(self.gpa);
+        if (self.shell_cmd) |sc| self.gpa.free(sc);
         self.children.deinit(self.gpa);
         self.keymap.deinit();
         if (self.keymap_fd >= 0) _ = c.close(self.keymap_fd);
@@ -361,12 +378,16 @@ pub const Server = struct {
     }
 
     pub fn spawn(self: *Server, cmd: []const u8) void {
-        const z = self.gpa.dupeSentinel(u8, cmd, 0) catch return;
+        _ = self.spawnPid(cmd);
+    }
+
+    fn spawnPid(self: *Server, cmd: []const u8) ?c.pid_t {
+        const z = self.gpa.dupeSentinel(u8, cmd, 0) catch return null;
         defer self.gpa.free(z);
         const pid = c.fork();
         if (pid < 0) {
             log.err("fork failed for '{s}'", .{cmd});
-            return;
+            return null;
         }
         if (pid == 0) {
             _ = c.setsid();
@@ -378,6 +399,18 @@ pub const Server = struct {
         }
         self.children.append(self.gpa, pid) catch {};
         log.info("spawned '{s}' (pid {d}) on WAYLAND_DISPLAY={s}", .{ cmd, pid, self.socket_name });
+        return pid;
+    }
+
+    /// Spawn a supervised desktop shell (in --session mode, restarted with
+    /// bounded backoff if it exits unexpectedly).
+    pub fn spawnShell(self: *Server, cmd: []const u8) void {
+        if (self.shell_cmd) |old| self.gpa.free(old);
+        self.shell_cmd = self.gpa.dupe(u8, cmd) catch null;
+        self.shell_restarts = 0;
+        self.shell_restart_at_ms = 0;
+        self.shell_pid = self.spawnPid(cmd);
+        self.shell_started_ms = monotonicMs();
     }
 
     /// Startup hardware diagnostics (stderr + /tmp/azc.log).
@@ -423,7 +456,7 @@ pub const Server = struct {
         var searched_len: usize = 0;
         if (findExecutable("azs", &buf, &searched, &searched_len)) |path| {
             log.info("session: found azs at {s}; auto-starting it", .{path});
-            self.spawn(path);
+            self.spawnShell(path);
         } else {
             log.warn("session: 'azs' not found; searched: {s}", .{searched[0..searched_len]});
             log.warn("session: continuing without the desktop shell (install azs next to azc, e.g. ~/.local/bin/azs, or use --exec)", .{});
@@ -480,7 +513,7 @@ pub const Server = struct {
     fn layerArea(self: *Server, oi: usize) Rect {
         // Non-exclusive layers (-1) cover the full output; others use the usable area.
         const info = self.backend.outputInfo(oi);
-        return .{ .w = info.width, .h = info.height };
+        return .{ .w = info.logicalWidth(), .h = info.logicalHeight() };
     }
 
     fn arrangeLayer(self: *Server, l: *LayerSurface) void {
@@ -492,8 +525,8 @@ pub const Server = struct {
                 area = self.wm.outputs.items[mi].usable();
             }
         }
-        const bw = l.surface.buf_w;
-        const bh = l.surface.buf_h;
+        const bw = l.surface.logicalWidth();
+        const bh = l.surface.logicalHeight();
         var w: i32 = @intCast(l.desired_w);
         var h: i32 = @intCast(l.desired_h);
         const a = l.anchor;
@@ -538,7 +571,7 @@ pub const Server = struct {
 
     fn toplevelStates(self: *Server, p: window.Placement, buf: *c.wl_array) void {
         c.wl_array_init(buf);
-        var states: [3]u32 = undefined;
+        var states: [4]u32 = undefined;
         var n: usize = 0;
         if (p.focused and self.mode == .session or p.focused) {
             states[n] = c.XDG_TOPLEVEL_STATE_ACTIVATED;
@@ -615,15 +648,18 @@ pub const Server = struct {
         }
     }
 
-    fn drawTreeGl(self: *Server, g: *@import("../renderer/gles.zig").GlesRenderer, s: *Surface, x: i32, y: i32, w: i32, h: i32) void {
+    fn drawTreeGl(self: *Server, g: *@import("../renderer/gles.zig").GlesRenderer, s: *Surface, x: i32, y: i32, w: i32, h: i32, scale: i32) void {
+        const sc = @max(1, scale);
         for (s.children.items) |ch| {
             if (ch.parent_gone or !ch.surface.mapped) continue;
-            if (isBelow(s, ch)) self.drawTreeGl(g, ch.surface, x + ch.x, y + ch.y, 0, 0);
+            if (isBelow(s, ch)) self.drawTreeGl(g, ch.surface, x + ch.x, y + ch.y, 0, 0, sc);
         }
-        drawSurfaceGl(g, s, x, y, w, h);
+        const lw = if (w > 0) w else s.logicalWidth();
+        const lh = if (h > 0) h else s.logicalHeight();
+        drawSurfaceGl(g, s, x * sc, y * sc, lw * sc, lh * sc);
         for (s.children.items) |ch| {
             if (ch.parent_gone or !ch.surface.mapped) continue;
-            if (!isBelow(s, ch)) self.drawTreeGl(g, ch.surface, x + ch.x, y + ch.y, 0, 0);
+            if (!isBelow(s, ch)) self.drawTreeGl(g, ch.surface, x + ch.x, y + ch.y, 0, 0, sc);
         }
     }
 
@@ -778,37 +814,40 @@ pub const Server = struct {
 
     fn composeGl(self: *Server, g: *@import("../renderer/gles.zig").GlesRenderer, oi: usize) void {
         g.begin(self.cfg.background);
+        const sc = @max(1, self.backend.outputInfo(oi).scale);
         const border = self.cfg.border_width;
         for ([_]u32{ 0, 1 }) |layer_id| {
             for (self.layers.items) |l| {
                 if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
                 self.arrangeLayer(l);
-                self.drawTreeGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+                self.drawTreeGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h, sc);
             }
         }
         self.wm.arrange(oi, &self.placements) catch {};
         for (self.placements.items) |p| {
             if (!p.visible) continue;
             const s = self.findSurfaceById(p.id) orelse continue;
+            const draw_w = if (p.floating and !p.fullscreen and s.logicalWidth() > 0) s.logicalWidth() else p.rect.w;
+            const draw_h = if (p.floating and !p.fullscreen and s.logicalHeight() > 0) s.logicalHeight() else p.rect.h;
             if (!p.fullscreen and border > 0) {
-                g.drawRect(p.rect.x - border, p.rect.y - border, p.rect.w + 2 * border, p.rect.h + 2 * border, if (p.focused) 0xff89b4fa else 0xff45475a);
+                g.drawRect((p.rect.x - border) * sc, (p.rect.y - border) * sc, (draw_w + 2 * border) * sc, (draw_h + 2 * border) * sc, if (p.focused) 0xff89b4fa else 0xff45475a);
             }
-            if (s.mapped) self.drawTreeGl(g, s, p.rect.x, p.rect.y, p.rect.w, p.rect.h) else g.drawRect(p.rect.x, p.rect.y, p.rect.w, p.rect.h, 0xff313244);
+            if (s.mapped) self.drawTreeGl(g, s, p.rect.x, p.rect.y, draw_w, draw_h, sc) else g.drawRect(p.rect.x * sc, p.rect.y * sc, draw_w * sc, draw_h * sc, 0xff313244);
         }
         for (self.popups.items) |pp| {
             const s = pp.xdg.surface;
             if (!s.mapped) continue;
             const pos = self.popupPosition(pp);
-            self.drawTreeGl(g, s, pos.x, pos.y, s.buf_w, s.buf_h);
+            self.drawTreeGl(g, s, pos.x, pos.y, s.logicalWidth(), s.logicalHeight(), sc);
         }
         for ([_]u32{ 2, 3 }) |layer_id| {
             for (self.layers.items) |l| {
                 if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
                 self.arrangeLayer(l);
-                self.drawTreeGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+                self.drawTreeGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h, sc);
             }
         }
-        if (oi == 0) cursor.drawGl(g, @intFromFloat(self.pointer_x), @intFromFloat(self.pointer_y));
+        if (oi == 0) cursor.drawGlScaled(g, @as(i32, @intFromFloat(self.pointer_x)) * sc, @as(i32, @intFromFloat(self.pointer_y)) * sc, sc);
     }
 
     // ------------------------------------------------------------ focus/input
@@ -838,6 +877,7 @@ pub const Server = struct {
     }
 
     pub fn updateKeyboardFocus(self: *Server) void {
+        if (!self.running) return;
         const target = self.focusedSurface();
         if (target == self.keyboard_focus) return;
         const serial = c.wl_display_next_serial(self.display);
@@ -956,7 +996,7 @@ pub const Server = struct {
             const s = pp.xdg.surface;
             if (!s.mapped) continue;
             const pos = self.popupPosition(pp);
-            if ((Rect{ .x = pos.x, .y = pos.y, .w = s.buf_w, .h = s.buf_h }).contains(px, py)) return .{ .surface = s, .x = pos.x, .y = pos.y };
+            if ((Rect{ .x = pos.x, .y = pos.y, .w = s.logicalWidth(), .h = s.logicalHeight() }).contains(px, py)) return .{ .surface = s, .x = pos.x, .y = pos.y };
         }
         const oi: usize = 0;
         if (self.wm.windowAt(oi, px, py, &self.placements)) |id| {
@@ -983,8 +1023,8 @@ pub const Server = struct {
 
     pub fn pointerMotion(self: *Server, x: f64, y: f64) void {
         const info = self.backend.outputInfo(0);
-        self.pointer_x = cursor.clampCoord(x, info.width);
-        self.pointer_y = cursor.clampCoord(y, info.height);
+        self.pointer_x = cursor.clampCoord(x, info.logicalWidth());
+        self.pointer_y = cursor.clampCoord(y, info.logicalHeight());
         self.scheduleRender();
         const px: i32 = @intFromFloat(self.pointer_x);
         const py: i32 = @intFromFloat(self.pointer_y);
@@ -1106,8 +1146,8 @@ pub const Server = struct {
                     const p = c.libinput_event_get_pointer_event(ev);
                     const info = self.backend.outputInfo(0);
                     self.pointerMotion(
-                        c.libinput_event_pointer_get_absolute_x_transformed(p, @intCast(info.width)),
-                        c.libinput_event_pointer_get_absolute_y_transformed(p, @intCast(info.height)),
+                        c.libinput_event_pointer_get_absolute_x_transformed(p, @intCast(info.logicalWidth())),
+                        c.libinput_event_pointer_get_absolute_y_transformed(p, @intCast(info.logicalHeight())),
                     );
                 },
                 .button => {
@@ -1272,7 +1312,14 @@ fn surfaceFrame(client: ?*c.wl_client, resource: ?*c.wl_resource, callback: u32)
 fn surfaceSetOpaqueRegion(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource) callconv(.c) void {}
 fn surfaceSetInputRegion(_: ?*c.wl_client, _: ?*c.wl_resource, _: ?*c.wl_resource) callconv(.c) void {}
 fn surfaceSetBufferTransform(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32) callconv(.c) void {}
-fn surfaceSetBufferScale(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32) callconv(.c) void {}
+fn surfaceSetBufferScale(_: ?*c.wl_client, resource: ?*c.wl_resource, scale: i32) callconv(.c) void {
+    if (scale < 1) {
+        c.wl_resource_post_error(resource, c.WL_SURFACE_ERROR_INVALID_SCALE, "buffer scale must be >= 1");
+        return;
+    }
+    const s = cast(Surface, c.wl_resource_get_user_data(resource));
+    s.pending_buffer_scale = scale;
+}
 fn surfaceOffset(_: ?*c.wl_client, _: ?*c.wl_resource, _: i32, _: i32) callconv(.c) void {}
 
 fn releaseBuffer(b: ?*c.wl_resource) void {
@@ -1398,6 +1445,8 @@ fn surfaceCommit(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void 
         sub.x = sub.pending_x;
         sub.y = sub.pending_y;
     }
+    s.buffer_scale = s.pending_buffer_scale;
+    if (!s.entered_output) sendSurfaceEnter(server, s);
     applyCachedChildren(s);
     if (s.pending_attached) {
         const attached = true;
@@ -1635,11 +1684,19 @@ fn bindOutput(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) c
     c.wl_output_send_mode(res, c.WL_OUTPUT_MODE_CURRENT | c.WL_OUTPUT_MODE_PREFERRED, info.width, info.height, info.refresh_mhz);
     if (v >= 2) {
         c.wl_output_send_scale(res, info.scale);
-        c.wl_output_send_done(res);
     }
     if (v >= 4) {
         c.wl_output_send_name(res, info.nameSlice().ptr);
         c.wl_output_send_description(res, "AZRNOS output");
+    }
+    if (v >= 2) {
+        c.wl_output_send_done(res);
+    }
+    for (server.surfaces.items) |s| {
+        if (s.client == client and !s.entered_output) {
+            c.wl_surface_send_enter(s.resource, res);
+            s.entered_output = true;
+        }
     }
 }
 
@@ -2391,6 +2448,28 @@ fn onInputFd(_: c_int, _: u32, data: ?*anyopaque) callconv(.c) c_int {
     return 0;
 }
 
+const max_shell_restarts: u32 = 5;
+
+fn monotonicMs() i64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+}
+
+fn sendSurfaceEnter(server: *Server, s: *Surface) void {
+    for (server.output_resources.items) |o| {
+        if (c.wl_resource_get_client(o.resource) == s.client) {
+            c.wl_surface_send_enter(s.resource, o.resource);
+            s.entered_output = true;
+        }
+    }
+}
+
+pub fn shellRestartBackoffMs(attempt: u32) i64 {
+    const shift: u5 = @intCast(@min(attempt, 4));
+    return @as(i64, 500) << shift;
+}
+
 fn reapChildren(server: *Server) void {
     var i: usize = 0;
     while (i < server.children.items.len) {
@@ -2398,10 +2477,42 @@ fn reapChildren(server: *Server) void {
         const pid = server.children.items[i];
         const r = std.c.waitpid(pid, &status, c.WNOHANG);
         if (r == pid) {
-            log.info("child {d} exited", .{pid});
+            const sig = status & 0x7f;
+            const code = (status >> 8) & 0xff;
+            if (sig != 0) {
+                log.warn("child {d} killed by signal {d}", .{ pid, sig });
+            } else if (code != 0) {
+                log.warn("child {d} exited with code {d}", .{ pid, code });
+            } else {
+                log.info("child {d} exited cleanly (code 0)", .{pid});
+            }
             _ = server.children.orderedRemove(i);
+            if (server.shell_pid != null and server.shell_pid.? == pid) {
+                server.shell_pid = null;
+                const now = monotonicMs();
+                if (now - server.shell_started_ms >= 30_000) server.shell_restarts = 0;
+                if (server.mode == .session and server.running and server.shell_cmd != null and server.shell_restarts < max_shell_restarts) {
+                    const backoff = shellRestartBackoffMs(server.shell_restarts);
+                    server.shell_restarts += 1;
+                    server.shell_restart_at_ms = now + backoff;
+                    log.warn("session: shell exited unexpectedly; scheduling restart {d}/{d} in {d}ms", .{ server.shell_restarts, max_shell_restarts, backoff });
+                } else if (server.shell_restarts >= max_shell_restarts) {
+                    log.err("session: shell reached max restarts ({d}); not restarting again", .{max_shell_restarts});
+                }
+            }
         } else i += 1;
     }
+}
+
+fn maybeRestartShell(server: *Server) void {
+    if (server.shell_pid != null or server.shell_restart_at_ms == 0) return;
+    const cmd = server.shell_cmd orelse return;
+    const now = monotonicMs();
+    if (now < server.shell_restart_at_ms) return;
+    server.shell_restart_at_ms = 0;
+    log.info("session: restarting shell '{s}' (attempt {d}/{d})", .{ cmd, server.shell_restarts, max_shell_restarts });
+    server.shell_pid = server.spawnPid(cmd);
+    server.shell_started_ms = now;
 }
 
 /// Create one wl_output global per backend output.
@@ -2443,8 +2554,8 @@ pub fn run(server: *Server, exit_after_ms: ?u64) void {
     }
     {
         const info = server.backend.outputInfo(0);
-        server.pointer_x = @floatFromInt(@divFloor(info.width, 2));
-        server.pointer_y = @floatFromInt(@divFloor(info.height, 2));
+        server.pointer_x = @floatFromInt(@divFloor(info.logicalWidth(), 2));
+        server.pointer_y = @floatFromInt(@divFloor(info.logicalHeight(), 2));
         server.scheduleRender();
     }
     server.logDiagnostics();
@@ -2452,11 +2563,22 @@ pub fn run(server: *Server, exit_after_ms: ?u64) void {
         c.wl_display_flush_clients(server.display);
         _ = c.wl_event_loop_dispatch(server.loop, 50);
         reapChildren(server);
+        maybeRestartShell(server);
     }
     log.info("shutting down after {d} frames", .{server.frames});
 }
 
+test "shellRestartBackoffMs grows exponentially and caps" {
+    try std.testing.expectEqual(@as(i64, 500), shellRestartBackoffMs(0));
+    try std.testing.expectEqual(@as(i64, 1000), shellRestartBackoffMs(1));
+    try std.testing.expectEqual(@as(i64, 2000), shellRestartBackoffMs(2));
+    try std.testing.expectEqual(@as(i64, 4000), shellRestartBackoffMs(3));
+    try std.testing.expectEqual(@as(i64, 8000), shellRestartBackoffMs(4));
+    try std.testing.expectEqual(@as(i64, 8000), shellRestartBackoffMs(9));
+}
+
 test {
+    _ = @import("../output/output.zig");
     _ = @import("../renderer/software.zig");
     _ = @import("../renderer/damage.zig");
     _ = @import("../input/keymap.zig");

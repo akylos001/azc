@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.1] - 2026-12-26
+
+### Fixed
+- 修复 4K/HiDPI 显示器（≥2560×1440，如 3840×2160）上应用显示分辨率低、界面模糊或尺寸异常的问题：
+  - DRM 输出自动为 ≥2560×1440 面板上报 `wl_output.scale = 2`（4K 逻辑坐标 1920×1080，物理帧缓冲 3840×2160），并修正 `wl_output.done` 事件发送顺序（在 `name`/`description` 之后发送）。
+  - 实现 `wl_surface.set_buffer_scale` 与 `wl_surface.enter(wl_output)`，使 Kitty、GTK、Qt、Electron、Firefox 与 AZS 等 Wayland 客户端按原生 4K 像素提交缓冲区，由 GLES2 渲染器 1:1 物理像素合成，不再模糊拉伸；光标也按输出缩放比例绘制。
+  - 浮动窗口按自身逻辑缓冲区尺寸绘制，避免被强行拉伸变形。
+- 增强 `--session` 模式子进程监控：`/tmp/azc.log` 详细记录子进程退出码与终止信号；若桌面 Shell（`azs`）意外退出，自动按指数退避（500ms～8s，最多 5 次）重启，避免桌面只剩空白背景。
+- 版本号更新为 0.2.1。
+
 ## 0.2.0 — 2026-12-26
 
 - `--session` 模式导出标准 Wayland 会话环境变量：`XDG_SESSION_TYPE=wayland`、`XDG_CURRENT_DESKTOP=AZRNOS`、`XDG_SESSION_DESKTOP=AZRNOS`、`ELECTRON_OZONE_PLATFORM_HINT=auto`、`QT_QPA_PLATFORM=wayland`、`GDK_BACKEND=wayland`、`SDL_VIDEODRIVER=wayland`、`MOZ_ENABLE_WAYLAND=1`；未设置 `DBUS_SESSION_BUS_ADDRESS` 且 `$XDG_RUNTIME_DIR/bus` 存在时自动设置。

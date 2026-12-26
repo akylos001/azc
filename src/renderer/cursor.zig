@@ -72,6 +72,11 @@ pub fn drawSoftware(r: *software.SoftwareRenderer, px: i32, py: i32) void {
 }
 
 pub fn drawGl(g: *gles.GlesRenderer, px: i32, py: i32) void {
+    drawGlScaled(g, px, py, 1);
+}
+
+pub fn drawGlScaled(g: *gles.GlesRenderer, px: i32, py: i32, scale_in: i32) void {
+    const sc = @max(1, scale_in);
     var y: i32 = 0;
     while (y < height) : (y += 1) {
         var x: i32 = 0;
@@ -81,7 +86,7 @@ pub fn drawGl(g: *gles.GlesRenderer, px: i32, py: i32) void {
             // Merge horizontal runs of the same colour into one rectangle.
             var run: i32 = 1;
             while (x + run < width and pixelAt(@intCast(x + run), @intCast(y)) == p) run += 1;
-            g.drawRect(px + x, py + y, run, 1, if (p == .outline) 0xff000000 else 0xffffffff);
+            g.drawRect(px + x * sc, py + y * sc, run * sc, sc, if (p == .outline) 0xff000000 else 0xffffffff);
             x += run - 1;
         }
     }

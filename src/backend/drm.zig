@@ -212,6 +212,7 @@ pub const Drm = struct {
             o.info.x = x;
             o.info.width = mode.hdisplay;
             o.info.height = mode.vdisplay;
+            o.info.scale = output.defaultScale(o.info.width, o.info.height);
             o.info.refresh_mhz = @as(i32, @intCast(mode.vrefresh)) * 1000;
             o.info.phys_w = @intCast(conn.*.mmWidth);
             o.info.phys_h = @intCast(conn.*.mmHeight);
@@ -219,10 +220,10 @@ pub const Drm = struct {
             const nm = std.fmt.bufPrint(&nb, "{s}-{d}", .{ connectorTypeName(conn.*.connector_type), conn.*.connector_type_id }) catch "DRM";
             o.info.setName(nm);
             o.active = true;
-            x += o.info.width;
+            x += o.info.logicalWidth();
             self.outputs[self.output_count] = o;
             self.output_count += 1;
-            log.info("drm: output {s}: {d}x{d}@{d}Hz (connector {d}, crtc {d})", .{ nm, mode.hdisplay, mode.vdisplay, mode.vrefresh, conn.*.connector_id, crtc });
+            log.info("drm: output {s}: {d}x{d}@{d}Hz scale={d} logical={d}x{d} (connector {d}, crtc {d})", .{ nm, mode.hdisplay, mode.vdisplay, mode.vrefresh, o.info.scale, o.info.logicalWidth(), o.info.logicalHeight(), conn.*.connector_id, crtc });
         }
     }
 
