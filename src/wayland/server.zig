@@ -21,12 +21,13 @@ const software = @import("../renderer/software.zig");
 const damage_mod = @import("../renderer/damage.zig");
 const keymap_mod = @import("../input/keymap.zig");
 const cursor = @import("../renderer/cursor.zig");
+const dmabuf_mod = @import("../renderer/dmabuf.zig");
 const input_mod = @import("../input/input.zig");
 const session = @import("../session/session.zig");
 
 pub const Rect = window.Rect;
 
-const Role = enum { none, toplevel, popup, layer, cursor, subsurface_like };
+const Role = enum { none, toplevel, popup, layer, cursor, subsurface_like, subsurface };
 
 pub const Buffer = struct {
     resource: *c.wl_resource,
@@ -58,10 +59,63 @@ pub const Surface = struct {
 
     win_id: window.WindowId = 0,
 
+    /// DMA-BUF backing the current content (null for wl_shm).
+    dmabuf: ?*DmaBuf = null,
+    /// DMA-BUF wl_buffer currently held by the compositor (released on replace).
+    held_buffer: ?*c.wl_resource = null,
+    dmabuf_warned: bool = false,
+    sub: ?*Subsurface = null,
+    children: std.ArrayList(*Subsurface) = .empty,
+    /// Number of children stacked below this surface.
+    below_count: usize = 0,
+
     fn deinit(self: *Surface) void {
         const gpa = self.server.gpa;
         if (self.pixels) |p| gpa.free(p);
         self.callbacks.deinit(gpa);
+        self.children.deinit(gpa);
+    }
+};
+
+pub const Subsurface = struct {
+    server: *Server,
+    resource: ?*c.wl_resource,
+    surface: *Surface,
+    parent: *Surface,
+    x: i32 = 0,
+    y: i32 = 0,
+    pending_x: i32 = 0,
+    pending_y: i32 = 0,
+    sync: bool = true,
+    cached: bool = false,
+    cached_buffer: ?*c.wl_resource = null,
+    cached_attached: bool = false,
+    parent_gone: bool = false,
+};
+
+pub const DmaBuf = struct {
+    server: *Server,
+    resource: ?*c.wl_resource = null,
+    width: i32,
+    height: i32,
+    fourcc: u32,
+    modifier: u64,
+    planes: [4]dmabuf_mod.Plane = @splat(.{}),
+    plane_count: u8 = 0,
+    refs: u32 = 1,
+
+    fn unref(self: *DmaBuf) void {
+        self.refs -= 1;
+        if (self.refs == 0) {
+            for (self.planes[0..self.plane_count]) |p| {
+                if (p.fd >= 0) _ = c.close(p.fd);
+            }
+            self.server.gpa.destroy(self);
+        }
+    }
+
+    fn desc(self: *const DmaBuf) dmabuf_mod.ImageDesc {
+        return .{ .width = self.width, .height = self.height, .fourcc = self.fourcc, .modifier = self.modifier, .planes = self.planes, .plane_count = self.plane_count };
     }
 };
 
@@ -235,6 +289,9 @@ pub const Server = struct {
         _ = c.wl_global_create(d, &c.wl_data_device_manager_interface, 3, self, bindDataDeviceManager) orelse return error.GlobalFailed;
         _ = c.wl_global_create(d, &c.xdg_wm_base_interface, 6, self, bindXdgWmBase) orelse return error.GlobalFailed;
         _ = c.wl_global_create(d, &c.zwlr_layer_shell_v1_interface, 4, self, bindLayerShell) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.wl_subcompositor_interface, 1, self, bindSubcompositor) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.zxdg_decoration_manager_v1_interface, 1, self, bindDecorationManager) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.zwp_linux_dmabuf_v1_interface, 4, self, bindDmabuf) orelse return error.GlobalFailed;
 
         if (socket) |name| {
             const z = try gpa.dupeSentinel(u8, name, 0);
@@ -546,6 +603,30 @@ pub const Server = struct {
         }, x, y, if (w > 0) w else s.buf_w, if (h > 0) h else s.buf_h);
     }
 
+    fn drawTreeSoftware(r: *software.SoftwareRenderer, s: *Surface, x: i32, y: i32, w: i32, h: i32) void {
+        for (s.children.items) |ch| {
+            if (ch.parent_gone or !ch.surface.mapped) continue;
+            if (isBelow(s, ch)) drawTreeSoftware(r, ch.surface, x + ch.x, y + ch.y, 0, 0);
+        }
+        drawSurfaceSoftware(r, s, x, y, w, h);
+        for (s.children.items) |ch| {
+            if (ch.parent_gone or !ch.surface.mapped) continue;
+            if (!isBelow(s, ch)) drawTreeSoftware(r, ch.surface, x + ch.x, y + ch.y, 0, 0);
+        }
+    }
+
+    fn drawTreeGl(self: *Server, g: *@import("../renderer/gles.zig").GlesRenderer, s: *Surface, x: i32, y: i32, w: i32, h: i32) void {
+        for (s.children.items) |ch| {
+            if (ch.parent_gone or !ch.surface.mapped) continue;
+            if (isBelow(s, ch)) self.drawTreeGl(g, ch.surface, x + ch.x, y + ch.y, 0, 0);
+        }
+        drawSurfaceGl(g, s, x, y, w, h);
+        for (s.children.items) |ch| {
+            if (ch.parent_gone or !ch.surface.mapped) continue;
+            if (!isBelow(s, ch)) self.drawTreeGl(g, ch.surface, x + ch.x, y + ch.y, 0, 0);
+        }
+    }
+
     fn composeSoftware(self: *Server, r: *software.SoftwareRenderer, oi: usize) void {
         r.clear(self.cfg.background);
         const border = self.cfg.border_width;
@@ -554,7 +635,7 @@ pub const Server = struct {
             for (self.layers.items) |l| {
                 if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
                 self.arrangeLayer(l);
-                drawSurfaceSoftware(r, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+                drawTreeSoftware(r, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
             }
         }
         // windows
@@ -567,7 +648,7 @@ pub const Server = struct {
                 r.fillRect(.{ .x = p.rect.x - border, .y = p.rect.y - border, .w = p.rect.w + 2 * border, .h = p.rect.h + 2 * border }, color);
             }
             if (s.mapped) {
-                drawSurfaceSoftware(r, s, p.rect.x, p.rect.y, p.rect.w, p.rect.h);
+                drawTreeSoftware(r, s, p.rect.x, p.rect.y, p.rect.w, p.rect.h);
             } else {
                 r.fillRect(p.rect, 0xff313244);
             }
@@ -577,13 +658,13 @@ pub const Server = struct {
             const s = pp.xdg.surface;
             if (!s.mapped) continue;
             const pos = self.popupPosition(pp);
-            drawSurfaceSoftware(r, s, pos.x, pos.y, s.buf_w, s.buf_h);
+            drawTreeSoftware(r, s, pos.x, pos.y, s.buf_w, s.buf_h);
         }
         for ([_]u32{ 2, 3 }) |layer_id| {
             for (self.layers.items) |l| {
                 if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
                 self.arrangeLayer(l);
-                drawSurfaceSoftware(r, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+                drawTreeSoftware(r, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
             }
         }
         if (oi == 0) cursor.drawSoftware(r, @intFromFloat(self.pointer_x), @intFromFloat(self.pointer_y));
@@ -659,6 +740,24 @@ pub const Server = struct {
     }
 
     fn drawSurfaceGl(g: *@import("../renderer/gles.zig").GlesRenderer, s: *Surface, x: i32, y: i32, w: i32, h: i32) void {
+        if (s.pixels == null) {
+            const db = s.dmabuf orelse return;
+            if (s.buf_w <= 0 or s.buf_h <= 0) return;
+            const tex = @import("../renderer/gles.zig").GlesRenderer.createTexture();
+            defer @import("../renderer/gles.zig").GlesRenderer.destroyTexture(tex);
+            const img = dmabuf_mod.importToTexture(g.display, tex, db.desc()) orelse {
+                if (!s.dmabuf_warned) {
+                    s.dmabuf_warned = true;
+                    log.warn("dmabuf: EGL import failed (format 0x{x}, modifier 0x{x})", .{ db.fourcc, db.modifier });
+                }
+                return;
+            };
+            defer dmabuf_mod.destroyImage(g.display, img);
+            if (s.opaque_format) c.glDisable(c.GL_BLEND);
+            g.drawTexture(tex, x, y, if (w > 0) w else s.buf_w, if (h > 0) h else s.buf_h);
+            if (s.opaque_format) c.glEnable(c.GL_BLEND);
+            return;
+        }
         const px = s.pixels orelse return;
         if (s.buf_w <= 0 or s.buf_h <= 0) return;
         const tex = @import("../renderer/gles.zig").GlesRenderer.createTexture();
@@ -684,7 +783,7 @@ pub const Server = struct {
             for (self.layers.items) |l| {
                 if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
                 self.arrangeLayer(l);
-                drawSurfaceGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+                self.drawTreeGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
             }
         }
         self.wm.arrange(oi, &self.placements) catch {};
@@ -694,19 +793,19 @@ pub const Server = struct {
             if (!p.fullscreen and border > 0) {
                 g.drawRect(p.rect.x - border, p.rect.y - border, p.rect.w + 2 * border, p.rect.h + 2 * border, if (p.focused) 0xff89b4fa else 0xff45475a);
             }
-            if (s.mapped) drawSurfaceGl(g, s, p.rect.x, p.rect.y, p.rect.w, p.rect.h) else g.drawRect(p.rect.x, p.rect.y, p.rect.w, p.rect.h, 0xff313244);
+            if (s.mapped) self.drawTreeGl(g, s, p.rect.x, p.rect.y, p.rect.w, p.rect.h) else g.drawRect(p.rect.x, p.rect.y, p.rect.w, p.rect.h, 0xff313244);
         }
         for (self.popups.items) |pp| {
             const s = pp.xdg.surface;
             if (!s.mapped) continue;
             const pos = self.popupPosition(pp);
-            drawSurfaceGl(g, s, pos.x, pos.y, s.buf_w, s.buf_h);
+            self.drawTreeGl(g, s, pos.x, pos.y, s.buf_w, s.buf_h);
         }
         for ([_]u32{ 2, 3 }) |layer_id| {
             for (self.layers.items) |l| {
                 if (l.layer != layer_id or l.output_index != oi or !l.surface.mapped) continue;
                 self.arrangeLayer(l);
-                drawSurfaceGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
+                self.drawTreeGl(g, l.surface, l.rect.x, l.rect.y, l.rect.w, l.rect.h);
             }
         }
         if (oi == 0) cursor.drawGl(g, @intFromFloat(self.pointer_x), @intFromFloat(self.pointer_y));
@@ -956,11 +1055,24 @@ pub const Server = struct {
     }
 
     pub fn pointerAxis(self: *Server, axis: u32, value: f64) void {
+        self.pointerAxisDiscrete(axis, value, 0);
+    }
+
+    pub fn pointerAxisDiscrete(self: *Server, axis: u32, value: f64, v120: i32) void {
         const f = self.pointer_focus orelse return;
         for (self.pointers.items) |p| {
             if (c.wl_resource_get_client(p) == f.client) {
+                const ver = c.wl_resource_get_version(p);
+                if (ver >= 5) c.wl_pointer_send_axis_source(p, c.WL_POINTER_AXIS_SOURCE_WHEEL);
+                if (ver >= 8 and v120 != 0) {
+                    c.wl_pointer_send_axis_value120(p, axis, v120);
+                } else if (ver >= 5 and v120 != 0) {
+                    var steps = @divTrunc(v120, 120);
+                    if (steps == 0) steps = if (v120 > 0) 1 else -1;
+                    c.wl_pointer_send_axis_discrete(p, axis, steps);
+                }
                 c.wl_pointer_send_axis(p, nowMs(), axis, fixed(value));
-                if (c.wl_resource_get_version(p) >= 5) c.wl_pointer_send_frame(p);
+                if (ver >= 5) c.wl_pointer_send_frame(p);
             }
         }
     }
@@ -1005,10 +1117,10 @@ pub const Server = struct {
                 .axis => {
                     const p = c.libinput_event_get_pointer_event(ev);
                     if (c.libinput_event_pointer_has_axis(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL) != 0) {
-                        self.pointerAxis(0, c.libinput_event_pointer_get_scroll_value(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL));
+                        self.pointerAxisDiscrete(0, c.libinput_event_pointer_get_scroll_value(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL), @intFromFloat(c.libinput_event_pointer_get_scroll_value_v120(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)));
                     }
                     if (c.libinput_event_pointer_has_axis(p, c.LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL) != 0) {
-                        self.pointerAxis(1, c.libinput_event_pointer_get_scroll_value(p, c.LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL));
+                        self.pointerAxisDiscrete(1, c.libinput_event_pointer_get_scroll_value(p, c.LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL), @intFromFloat(c.libinput_event_pointer_get_scroll_value_v120(p, c.LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL)));
                     }
                 },
                 else => {},
@@ -1172,8 +1284,16 @@ fn releaseBuffer(b: ?*c.wl_resource) void {
 fn copyBuffer(s: *Surface, buf: *c.wl_resource) void {
     const shm = c.wl_shm_buffer_get(buf);
     if (shm == null) {
-        log.warn("client attached a non-shm buffer; ignored (linux-dmabuf not yet supported)", .{});
+        if (dmabufFromBuffer(buf)) |db| {
+            attachDmabuf(s, db, buf);
+            return;
+        }
+        log.warn("client attached an unknown buffer type; ignored", .{});
         return;
+    }
+    if (s.dmabuf) |old| {
+        old.unref();
+        s.dmabuf = null;
     }
     const w = c.wl_shm_buffer_get_width(shm);
     const h = c.wl_shm_buffer_get_height(shm);
@@ -1203,23 +1323,89 @@ fn copyBuffer(s: *Surface, buf: *c.wl_resource) void {
     s.opaque_format = format == c.WL_SHM_FORMAT_XRGB8888;
 }
 
+/// Apply a surface's pending buffer (shared by normal and cached subsurface commits).
+fn applyAttached(s: *Surface, attached: bool, new_buf: ?*c.wl_resource) void {
+    if (!attached) return;
+    if (new_buf) |nb| {
+        const is_dma = c.wl_shm_buffer_get(nb) == null and dmabufFromBuffer(nb) != null;
+        if (s.held_buffer) |hb| {
+            if (hb != nb) c.wl_buffer_send_release(hb);
+            s.held_buffer = null;
+        }
+        copyBuffer(s, nb);
+        if (is_dma) {
+            // Keep the DMA-BUF until it is replaced: the GPU may still sample it.
+            s.held_buffer = nb;
+        } else {
+            releaseBuffer(nb);
+        }
+        s.mapped = s.pixels != null or s.dmabuf != null;
+    } else {
+        if (s.held_buffer) |hb| {
+            c.wl_buffer_send_release(hb);
+            s.held_buffer = null;
+        }
+        if (s.dmabuf) |old| {
+            old.unref();
+            s.dmabuf = null;
+        }
+        s.mapped = false;
+    }
+}
+
+fn effectiveSync(sub: *Subsurface) bool {
+    var cur: ?*Subsurface = sub;
+    while (cur) |ss| {
+        if (ss.sync) return true;
+        cur = ss.parent.sub;
+    }
+    return false;
+}
+
+/// Apply cached state of synchronized children (recursively) when parent commits.
+fn applyCachedChildren(parent: *Surface) void {
+    for (parent.children.items) |ch| {
+        if (!ch.cached) continue;
+        ch.cached = false;
+        applyAttached(ch.surface, ch.cached_attached, ch.cached_buffer);
+        ch.cached_attached = false;
+        ch.cached_buffer = null;
+        ch.x = ch.pending_x;
+        ch.y = ch.pending_y;
+        applyCachedChildren(ch.surface);
+    }
+}
+
 fn surfaceCommit(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
     const s = cast(Surface, c.wl_resource_get_user_data(resource));
     const server = s.server;
-    if (s.pending_attached) {
-        s.pending_attached = false;
-        const new_buf = s.pending_buffer;
-        s.pending_buffer = null;
-        if (new_buf) |nb| {
-            copyBuffer(s, nb);
-            releaseBuffer(nb);
-            s.mapped = s.pixels != null;
-        } else {
-            s.mapped = false;
+    if (s.sub) |sub| {
+        if (effectiveSync(sub)) {
+            if (s.pending_attached) {
+                if (sub.cached_attached and sub.cached_buffer != null and sub.cached_buffer != s.pending_buffer) {
+                    // superseded cached buffer: release it
+                    c.wl_buffer_send_release(sub.cached_buffer.?);
+                }
+                sub.cached_attached = true;
+                sub.cached_buffer = s.pending_buffer;
+                s.pending_attached = false;
+                s.pending_buffer = null;
+            }
+            sub.cached = true;
+            server.scheduleRender();
+            return;
         }
-        s.buffer = null;
+        sub.x = sub.pending_x;
+        sub.y = sub.pending_y;
     }
-
+    applyCachedChildren(s);
+    if (s.pending_attached) {
+        const attached = true;
+        const nb = s.pending_buffer;
+        s.pending_attached = false;
+        s.pending_buffer = null;
+        applyAttached(s, attached, nb);
+    }
     role_switch: switch (s.role) {
         .toplevel => {
             const xdg = s.xdg orelse break :role_switch;
@@ -1291,6 +1477,24 @@ fn surfaceDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
     if (server.pointer_focus == s) server.pointer_focus = null;
     if (server.button_grab == s) server.button_grab = null;
     if (server.keyboard_focus == s) server.keyboard_focus = null;
+    if (s.held_buffer) |hb| {
+        c.wl_buffer_send_release(hb);
+        s.held_buffer = null;
+    }
+    if (s.dmabuf) |db| {
+        db.unref();
+        s.dmabuf = null;
+    }
+    if (s.sub) |sub| {
+        removeSubsurfaceFromParent(sub);
+        if (sub.cached_buffer) |cb2| c.wl_buffer_send_release(cb2);
+        sub.surface.sub = null;
+        server.gpa.destroy(sub);
+        s.sub = null;
+    }
+    for (s.children.items) |ch| {
+        ch.parent_gone = true;
+    }
     for (s.callbacks.items) |cb| c.wl_resource_set_destructor(cb, null);
     removePtr(*Surface, &server.surfaces, s);
     s.deinit();
@@ -2258,6 +2462,8 @@ test {
     _ = @import("../input/keymap.zig");
     _ = @import("../renderer/cursor.zig");
     _ = @import("../renderer/egl_config.zig");
+    _ = @import("../renderer/dmabuf.zig");
+    _ = @import("../session/env.zig");
     _ = @import("../core/cli.zig");
     _ = @import("../config/config.zig");
     _ = @import("../workspace/workspace.zig");
@@ -2339,4 +2545,480 @@ pub fn findExecutable(name: []const u8, buf: []u8, searched: []u8, searched_len:
         .path = log.getenv("PATH"),
         .home = log.getenv("HOME"),
     }, searched, searched_len);
+}
+
+// ============================================================ wl_subcompositor
+
+fn removeSubsurfaceFromParent(sub: *Subsurface) void {
+    if (sub.parent_gone) return;
+    removePtr(*Subsurface, &sub.parent.children, sub);
+}
+
+fn resourceDestroyReq(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+
+fn subsurfaceSetPosition(_: ?*c.wl_client, resource: ?*c.wl_resource, x: i32, y: i32) callconv(.c) void {
+    const sub = cast(Subsurface, c.wl_resource_get_user_data(resource));
+    sub.pending_x = x;
+    sub.pending_y = y;
+}
+
+fn indexOfChild(parent: *Surface, ch: *Subsurface) ?usize {
+    for (parent.children.items, 0..) |x, i| if (x == ch) return i;
+    return null;
+}
+
+fn restack(sub: *Subsurface, sibling_res: ?*c.wl_resource, above: bool) void {
+    const sib_surface = Server.surfaceFromResource(sibling_res) orelse return;
+    if (sub.parent_gone) return;
+    const parent = sub.parent;
+    if (sib_surface != parent) {
+        const ss = sib_surface.sub orelse return;
+        if (ss.parent != parent or ss.parent_gone) return;
+    }
+    const was_below = isBelow(parent, sub);
+    removePtr(*Subsurface, &parent.children, sub);
+    if (was_below and parent.below_count > 0) parent.below_count -= 1;
+    var at: usize = 0;
+    if (sib_surface == parent) {
+        at = if (above) parent.below_count else parent.below_count;
+        if (!above) {
+            // place directly below parent: end of below section
+            at = parent.below_count;
+            parent.children.insert(parent.server.gpa, at, sub) catch {};
+            parent.below_count += 1;
+        } else {
+            // directly above parent: start of above section
+            at = parent.below_count;
+            parent.children.insert(parent.server.gpa, at, sub) catch {};
+        }
+    } else {
+        const sib = sib_surface.sub.?;
+        const si = indexOfChild(parent, sib) orelse parent.children.items.len;
+        const sib_below = si < parent.below_count;
+        at = if (above) si + 1 else si;
+        parent.children.insert(parent.server.gpa, @min(at, parent.children.items.len), sub) catch {};
+        if (sib_below) parent.below_count += 1;
+    }
+    sub.server.scheduleRender();
+}
+
+fn subsurfacePlaceAbove(_: ?*c.wl_client, resource: ?*c.wl_resource, sibling: ?*c.wl_resource) callconv(.c) void {
+    restack(cast(Subsurface, c.wl_resource_get_user_data(resource)), sibling, true);
+}
+fn subsurfacePlaceBelow(_: ?*c.wl_client, resource: ?*c.wl_resource, sibling: ?*c.wl_resource) callconv(.c) void {
+    restack(cast(Subsurface, c.wl_resource_get_user_data(resource)), sibling, false);
+}
+fn subsurfaceSetSync(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    cast(Subsurface, c.wl_resource_get_user_data(resource)).sync = true;
+}
+fn subsurfaceSetDesync(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    const sub = cast(Subsurface, c.wl_resource_get_user_data(resource));
+    sub.sync = false;
+    if (sub.cached and !effectiveSync(sub)) {
+        sub.cached = false;
+        applyAttached(sub.surface, sub.cached_attached, sub.cached_buffer);
+        sub.cached_attached = false;
+        sub.cached_buffer = null;
+        sub.x = sub.pending_x;
+        sub.y = sub.pending_y;
+        sub.server.scheduleRender();
+    }
+}
+
+fn subsurfaceDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const sub = cast(Subsurface, c.wl_resource_get_user_data(resource));
+    sub.resource = null;
+    if (sub.surface.sub == sub) {
+        removeSubsurfaceFromParent(sub);
+        if (sub.cached_buffer) |cb| c.wl_buffer_send_release(cb);
+        sub.surface.sub = null;
+        sub.surface.role = .none;
+        sub.server.scheduleRender();
+        sub.server.gpa.destroy(sub);
+    }
+}
+
+const subsurface_impl = c.struct_wl_subsurface_interface{
+    .destroy = resourceDestroyReq,
+    .set_position = subsurfaceSetPosition,
+    .place_above = subsurfacePlaceAbove,
+    .place_below = subsurfacePlaceBelow,
+    .set_sync = subsurfaceSetSync,
+    .set_desync = subsurfaceSetDesync,
+};
+
+fn isAncestor(maybe_ancestor: *Surface, s: *Surface) bool {
+    var cur: ?*Surface = s;
+    var depth: usize = 0;
+    while (cur) |x| : (depth += 1) {
+        if (x == maybe_ancestor) return true;
+        if (depth > 64) return true;
+        const sub = x.sub orelse return false;
+        if (sub.parent_gone) return false;
+        cur = sub.parent;
+    }
+    return false;
+}
+
+fn subcompositorGetSubsurface(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, surface_res: ?*c.wl_resource, parent_res: ?*c.wl_resource) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const s = Server.surfaceFromResource(surface_res) orelse return;
+    const parent = Server.surfaceFromResource(parent_res) orelse return;
+    if (s == parent or s.sub != null or (s.role != .none and s.role != .subsurface) or isAncestor(s, parent)) {
+        c.wl_resource_post_error(resource, c.WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "invalid subsurface");
+        return;
+    }
+    const res = c.wl_resource_create(client, &c.wl_subsurface_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const sub = server.gpa.create(Subsurface) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    sub.* = .{ .server = server, .resource = res, .surface = s, .parent = parent };
+    s.sub = sub;
+    s.role = .subsurface;
+    parent.children.append(server.gpa, sub) catch {};
+    c.wl_resource_set_implementation(res, &subsurface_impl, sub, subsurfaceDestroyed);
+}
+
+const subcompositor_impl = c.struct_wl_subcompositor_interface{
+    .destroy = resourceDestroyReq,
+    .get_subsurface = subcompositorGetSubsurface,
+};
+
+fn bindSubcompositor(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    _ = version;
+    const res = c.wl_resource_create(client, &c.wl_subcompositor_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &subcompositor_impl, data, null);
+}
+
+// ======================================================= xdg-decoration
+
+const deco_mode_server_side: u32 = 2;
+
+fn decoSetMode(_: ?*c.wl_client, resource: ?*c.wl_resource, _: u32) callconv(.c) void {
+    c.zxdg_toplevel_decoration_v1_send_configure(resource, deco_mode_server_side);
+}
+fn decoUnsetMode(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.zxdg_toplevel_decoration_v1_send_configure(resource, deco_mode_server_side);
+}
+
+const deco_impl = c.struct_zxdg_toplevel_decoration_v1_interface{
+    .destroy = resourceDestroyReq,
+    .set_mode = decoSetMode,
+    .unset_mode = decoUnsetMode,
+};
+
+fn decoGetToplevelDecoration(client: ?*c.wl_client, _: ?*c.wl_resource, id: u32, _: ?*c.wl_resource) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.zxdg_toplevel_decoration_v1_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &deco_impl, null, null);
+    c.zxdg_toplevel_decoration_v1_send_configure(res, deco_mode_server_side);
+}
+
+const deco_manager_impl = c.struct_zxdg_decoration_manager_v1_interface{
+    .destroy = resourceDestroyReq,
+    .get_toplevel_decoration = decoGetToplevelDecoration,
+};
+
+fn bindDecorationManager(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    _ = version;
+    const res = c.wl_resource_create(client, &c.zxdg_decoration_manager_v1_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &deco_manager_impl, data, null);
+}
+
+// ========================================================== linux-dmabuf
+
+const dmabuf_formats = [_]u32{ 0x34325258, 0x34325241, 0x34324258, 0x34324241 }; // XR24 AR24 XB24 AB24
+const dmabuf_modifiers = [_]u64{ dmabuf_mod.mod_invalid, dmabuf_mod.mod_linear };
+
+fn dmabufFromBuffer(buf: *c.wl_resource) ?*DmaBuf {
+    if (c.wl_resource_instance_of(buf, &c.wl_buffer_interface, &dmabuf_buffer_impl) == 0) return null;
+    const data = c.wl_resource_get_user_data(buf) orelse return null;
+    return @ptrCast(@alignCast(data));
+}
+
+fn dmabufBufferDestroy(_: ?*c.wl_client, resource: ?*c.wl_resource) callconv(.c) void {
+    c.wl_resource_destroy(resource);
+}
+
+fn dmabufBufferDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const db = cast(DmaBuf, c.wl_resource_get_user_data(resource));
+    db.resource = null;
+    db.unref();
+}
+
+const dmabuf_buffer_impl = c.struct_wl_buffer_interface{
+    .destroy = dmabufBufferDestroy,
+};
+
+/// Software fallback: map a linear DMA-BUF and copy it into the surface pixels.
+fn copyDmabufLinear(s: *Surface, db: *DmaBuf) bool {
+    if (db.modifier != dmabuf_mod.mod_linear and db.modifier != dmabuf_mod.mod_invalid) return false;
+    if (db.plane_count < 1) return false;
+    const p = db.planes[0];
+    const stride: usize = p.stride;
+    if (stride < @as(usize, @intCast(db.width * 4))) return false;
+    const len = @as(usize, p.offset) + stride * @as(usize, @intCast(db.height));
+    const map = c.mmap(null, len, c.PROT_READ, c.MAP_SHARED, p.fd, 0);
+    if (map == c.MAP_FAILED or map == null) return false;
+    defer _ = c.munmap(map, len);
+    const size: usize = @intCast(db.width * db.height * 4);
+    if (s.pixels == null or s.pixels.?.len != size) {
+        if (s.pixels) |old| s.server.gpa.free(old);
+        s.pixels = s.server.gpa.alloc(u8, size) catch {
+            s.pixels = null;
+            return false;
+        };
+    }
+    const src: [*]const u8 = @ptrCast(map);
+    var y: usize = 0;
+    while (y < @as(usize, @intCast(db.height))) : (y += 1) {
+        const so = @as(usize, p.offset) + y * stride;
+        const do = y * @as(usize, @intCast(db.width * 4));
+        @memcpy(s.pixels.?[do..][0..@intCast(db.width * 4)], src[so..][0..@intCast(db.width * 4)]);
+    }
+    // ABGR/XBGR are stored R,G,B,A in memory; convert to B,G,R,A.
+    if (db.fourcc == 0x34324241 or db.fourcc == 0x34324258) {
+        var i: usize = 0;
+        while (i + 3 < size) : (i += 4) {
+            const t = s.pixels.?[i];
+            s.pixels.?[i] = s.pixels.?[i + 2];
+            s.pixels.?[i + 2] = t;
+        }
+    }
+    return true;
+}
+
+fn attachDmabuf(s: *Surface, db: *DmaBuf, buf: *c.wl_resource) void {
+    _ = buf;
+    if (s.dmabuf) |old| old.unref();
+    db.refs += 1;
+    s.dmabuf = db;
+    s.buf_w = db.width;
+    s.buf_h = db.height;
+    s.opaque_format = dmabuf_mod.isOpaqueFourcc(db.fourcc);
+    const use_gl = switch (s.server.backend.*) {
+        .drm => |*d| d.use_gl,
+        else => false,
+    };
+    if (s.pixels) |old| {
+        s.server.gpa.free(old);
+        s.pixels = null;
+    }
+    if (!use_gl or !dmabuf_mod.importSupported()) {
+        if (!copyDmabufLinear(s, db)) log.warn("dmabuf: cannot map buffer for software rendering", .{});
+    }
+}
+
+const Params = struct {
+    server: *Server,
+    planes: [4]?dmabuf_mod.Plane = @splat(null),
+    modifier: u64 = dmabuf_mod.mod_invalid,
+    used: bool = false,
+};
+
+fn paramsAdd(_: ?*c.wl_client, resource: ?*c.wl_resource, fd: i32, plane_idx: u32, offset: u32, stride: u32, modifier_hi: u32, modifier_lo: u32) callconv(.c) void {
+    const p = cast(Params, c.wl_resource_get_user_data(resource));
+    if (plane_idx >= 4) {
+        _ = c.close(fd);
+        c.wl_resource_post_error(resource, c.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX, "plane index out of range");
+        return;
+    }
+    if (p.planes[plane_idx] != null) {
+        _ = c.close(fd);
+        c.wl_resource_post_error(resource, c.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET, "plane already set");
+        return;
+    }
+    p.planes[plane_idx] = .{ .fd = fd, .offset = offset, .stride = stride };
+    p.modifier = (@as(u64, modifier_hi) << 32) | modifier_lo;
+}
+
+fn paramsCreateBuffer(client: ?*c.wl_client, resource: ?*c.wl_resource, buffer_id: ?u32, width: i32, height: i32, format: u32, flags: u32) ?*c.wl_resource {
+    _ = flags;
+    const p = cast(Params, c.wl_resource_get_user_data(resource));
+    if (p.used) {
+        c.wl_resource_post_error(resource, c.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED, "params already used");
+        return null;
+    }
+    p.used = true;
+    var count: u8 = 0;
+    while (count < 4 and p.planes[count] != null) : (count += 1) {}
+    if (count == 0 or width <= 0 or height <= 0) {
+        if (buffer_id == null) c.zwp_linux_buffer_params_v1_send_failed(resource);
+        return null;
+    }
+    const db = p.server.gpa.create(DmaBuf) catch return null;
+    db.* = .{ .server = p.server, .width = width, .height = height, .fourcc = format, .modifier = p.modifier, .plane_count = count };
+    var i: usize = 0;
+    while (i < count) : (i += 1) db.planes[i] = p.planes[i].?;
+    // ownership of fds moves to the DmaBuf
+    i = 0;
+    while (i < 4) : (i += 1) p.planes[i] = null;
+    const id: u32 = buffer_id orelse 0;
+    const buf = c.wl_resource_create(client, &c.wl_buffer_interface, 1, id) orelse {
+        db.unref();
+        c.wl_client_post_no_memory(client);
+        return null;
+    };
+    db.resource = buf;
+    c.wl_resource_set_implementation(buf, &dmabuf_buffer_impl, db, dmabufBufferDestroyed);
+    return buf;
+}
+
+fn paramsCreate(client: ?*c.wl_client, resource: ?*c.wl_resource, width: i32, height: i32, format: u32, flags: u32) callconv(.c) void {
+    if (paramsCreateBuffer(client, resource, null, width, height, format, flags)) |buf| {
+        c.zwp_linux_buffer_params_v1_send_created(resource, buf);
+    } else {
+        c.zwp_linux_buffer_params_v1_send_failed(resource);
+    }
+}
+
+fn paramsCreateImmed(client: ?*c.wl_client, resource: ?*c.wl_resource, buffer_id: u32, width: i32, height: i32, format: u32, flags: u32) callconv(.c) void {
+    _ = paramsCreateBuffer(client, resource, buffer_id, width, height, format, flags);
+}
+
+fn paramsDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const p = cast(Params, c.wl_resource_get_user_data(resource));
+    for (p.planes) |pl| if (pl) |x| {
+        if (x.fd >= 0) _ = c.close(x.fd);
+    };
+    p.server.gpa.destroy(p);
+}
+
+const params_impl = c.struct_zwp_linux_buffer_params_v1_interface{
+    .destroy = resourceDestroyReq,
+    .add = paramsAdd,
+    .create = paramsCreate,
+    .create_immed = paramsCreateImmed,
+};
+
+fn dmabufCreateParams(client: ?*c.wl_client, resource: ?*c.wl_resource, params_id: u32) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.zwp_linux_buffer_params_v1_interface, c.wl_resource_get_version(resource), params_id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const p = server.gpa.create(Params) catch {
+        c.wl_resource_destroy(res);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    p.* = .{ .server = server };
+    c.wl_resource_set_implementation(res, &params_impl, p, paramsDestroyed);
+}
+
+fn mainDevice(server: *Server) u64 {
+    switch (server.backend.*) {
+        .drm => |*d| {
+            var st: c.struct_stat = std.mem.zeroes(c.struct_stat);
+            if (d.drm_fd >= 0 and c.fstat(d.drm_fd, &st) == 0) return @intCast(st.st_rdev);
+        },
+        else => {},
+    }
+    return 0;
+}
+
+fn sendFeedback(server: *Server, fb: *c.wl_resource) void {
+    const entries = dmabuf_formats.len * dmabuf_modifiers.len;
+    const size: usize = entries * 16;
+    const fd = @as(c_int, @intCast(std.os.linux.memfd_create("azc-dmabuf-formats", 1)));
+    if (fd < 0) return;
+    defer _ = c.close(fd);
+    var table: [dmabuf_formats.len * dmabuf_modifiers.len * 16]u8 = @splat(0);
+    var n: usize = 0;
+    for (dmabuf_formats) |f| for (dmabuf_modifiers) |m| {
+        std.mem.writeInt(u32, table[n * 16 ..][0..4], f, .little);
+        std.mem.writeInt(u64, table[n * 16 + 8 ..][0..8], m, .little);
+        n += 1;
+    };
+    _ = c.write(fd, &table, size);
+    var dev: c.wl_array = undefined;
+    c.wl_array_init(&dev);
+    if (c.wl_array_add(&dev, 8)) |slot| {
+        const ptr: *u64 = @ptrCast(@alignCast(slot));
+        ptr.* = mainDevice(server);
+    }
+    c.zwp_linux_dmabuf_feedback_v1_send_format_table(fb, fd, @intCast(size));
+    c.zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev);
+    c.zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(fb, &dev);
+    var idx: c.wl_array = undefined;
+    c.wl_array_init(&idx);
+    var i: u16 = 0;
+    while (i < entries) : (i += 1) {
+        if (c.wl_array_add(&idx, 2)) |slot| {
+            const ptr: *u16 = @ptrCast(@alignCast(slot));
+            ptr.* = i;
+        }
+    }
+    c.zwp_linux_dmabuf_feedback_v1_send_tranche_formats(fb, &idx);
+    c.zwp_linux_dmabuf_feedback_v1_send_tranche_flags(fb, 0);
+    c.zwp_linux_dmabuf_feedback_v1_send_tranche_done(fb);
+    c.zwp_linux_dmabuf_feedback_v1_send_done(fb);
+    c.wl_array_release(&dev);
+    c.wl_array_release(&idx);
+}
+
+fn dmabufGetFeedback(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.zwp_linux_dmabuf_feedback_v1_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &feedback_impl, null, null);
+    sendFeedback(server, res);
+}
+
+fn dmabufGetSurfaceFeedback(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, _: ?*c.wl_resource) callconv(.c) void {
+    dmabufGetFeedback(client, resource, id);
+}
+
+const feedback_impl = c.struct_zwp_linux_dmabuf_feedback_v1_interface{
+    .destroy = resourceDestroyReq,
+};
+
+const dmabuf_impl = c.struct_zwp_linux_dmabuf_v1_interface{
+    .destroy = resourceDestroyReq,
+    .create_params = dmabufCreateParams,
+    .get_default_feedback = dmabufGetFeedback,
+    .get_surface_feedback = dmabufGetSurfaceFeedback,
+};
+
+fn bindDmabuf(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const v: u32 = @min(version, 4);
+    const res = c.wl_resource_create(client, &c.zwp_linux_dmabuf_v1_interface, @intCast(v), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &dmabuf_impl, data, null);
+    if (v < 4) {
+        for (dmabuf_formats) |f| {
+            c.zwp_linux_dmabuf_v1_send_format(res, f);
+            if (v >= 3) {
+                for (dmabuf_modifiers) |m| {
+                    c.zwp_linux_dmabuf_v1_send_modifier(res, f, @truncate(m >> 32), @truncate(m));
+                }
+            }
+        }
+    }
+}
+
+fn isBelow(parent: *Surface, ch: *Subsurface) bool {
+    for (parent.children.items[0..@min(parent.below_count, parent.children.items.len)]) |x| {
+        if (x == ch) return true;
+    }
+    return false;
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — 2026-12-26
+
+- `--session` 模式导出标准 Wayland 会话环境变量：`XDG_SESSION_TYPE=wayland`、`XDG_CURRENT_DESKTOP=AZRNOS`、`XDG_SESSION_DESKTOP=AZRNOS`、`ELECTRON_OZONE_PLATFORM_HINT=auto`、`QT_QPA_PLATFORM=wayland`、`GDK_BACKEND=wayland`、`SDL_VIDEODRIVER=wayland`、`MOZ_ENABLE_WAYLAND=1`；未设置 `DBUS_SESSION_BUS_ADDRESS` 且 `$XDG_RUNTIME_DIR/bus` 存在时自动设置。
+- 新增 `wl_subcompositor` / `wl_subsurface`：记录父子关系与位置，支持同步/非同步提交与 place_above/place_below，软件与 GL 渲染都会绘制子表面。
+- 新增 `zxdg_decoration_manager_v1`，统一回复 server-side 装饰。
+- 新增 `zwp_linux_dmabuf_v1` v4：v3 客户端收到 format/modifier，v4 客户端收到 default/surface feedback；`create_params`/`add`/`create`/`create_immed` 创建 DMA-BUF `wl_buffer`，合成器接管客户端传来的 fd 并在 buffer 销毁时关闭。GL 路径通过 `eglCreateImageKHR` + `glEGLImageTargetTexture2DOES` 导入；软件/headless 路径对 linear buffer 使用 mmap 拷贝。
+- 鼠标滚轮：在 `wl_pointer.axis` 前后发送 axis_source、axis_discrete（版本 >= 5）或 axis_value120（版本 >= 8），并发送 frame。
+
 ## 0.1.4 — 2026-12-26
 
 - 修复 EGL/GLESv2 路径下画面停在第一帧、鼠标无法移动的问题：`pageFlipHandler` 在释放上一块 `gbm_bo` 时调用了 `drmModeRmFB`，但该 FB 仍缓存在 bo 的 user data 中；Mesa 复用该 bo 后 `fbForBo` 返回已删除的 FB，之后每次 `drmModePageFlip` 都失败。现在只在 GBM 真正销毁 bo 时由 `destroyFb` 调用 `drmModeRmFB`。

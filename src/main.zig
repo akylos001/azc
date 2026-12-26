@@ -7,8 +7,9 @@ const config_mod = @import("config/config.zig");
 const backend_mod = @import("backend/backend.zig");
 const server_mod = @import("wayland/server.zig");
 const session = @import("session/session.zig");
+const env_mod = @import("session/env.zig");
 
-pub const version = "0.1.4";
+pub const version = "0.2.0";
 
 /// Make sure XDG_RUNTIME_DIR exists (tests / minimal environments).
 fn ensureRuntimeDir(gpa: std.mem.Allocator) void {
@@ -96,6 +97,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     defer be.deinit();
 
+    if (opts.mode == .session) env_mod.applySessionEnv();
+
     const server = server_mod.Server.create(gpa, &cfg, &be, opts.mode, opts.socket) catch |e| {
         log.err("failed to start Wayland server: {s}", .{@errorName(e)});
         return 1;
@@ -135,3 +138,5 @@ pub const Manager = @import("workspace/workspace.zig").Manager;
 pub const server_api = @import("wayland/server.zig");
 pub const keymap = @import("input/keymap.zig");
 pub const cursor = @import("renderer/cursor.zig");
+pub const session_env = @import("session/env.zig");
+pub const dmabuf = @import("renderer/dmabuf.zig");
