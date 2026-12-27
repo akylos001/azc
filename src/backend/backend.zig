@@ -26,6 +26,21 @@ pub const Backend = union(Kind) {
         };
     }
 
+    /// Turn display power on/off (DRM DPMS; tracked state on headless).
+    pub fn setPower(self: *Backend, on: bool) void {
+        switch (self.*) {
+            .headless => |*h| h.setPower(on),
+            .drm => |*d| d.setPower(on),
+        }
+    }
+
+    pub fn isDisplayOn(self: *Backend) bool {
+        return switch (self.*) {
+            .headless => |*h| h.isDisplayOn(),
+            .drm => |*d| d.isDisplayOn(),
+        };
+    }
+
     pub fn deinit(self: *Backend) void {
         switch (self.*) {
             .headless => |*h| h.deinit(),

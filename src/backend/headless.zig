@@ -10,6 +10,8 @@ pub const Headless = struct {
     renderer: software.SoftwareRenderer,
     info: output.OutputInfo,
     frames: u64 = 0,
+    /// Simulated display power (no hardware on the headless backend).
+    display_on: bool = true,
 
     pub fn init(gpa: std.mem.Allocator, width: i32, height: i32) !Headless {
         var info = output.OutputInfo{ .id = 1, .width = width, .height = height };
@@ -24,6 +26,15 @@ pub const Headless = struct {
     }
 
     pub fn present(self: *Headless) void {
+        if (!self.display_on) return;
         self.frames += 1;
+    }
+
+    pub fn setPower(self: *Headless, on: bool) void {
+        self.display_on = on;
+    }
+
+    pub fn isDisplayOn(self: *const Headless) bool {
+        return self.display_on;
     }
 };

@@ -23,6 +23,7 @@ const keymap_mod = @import("../input/keymap.zig");
 const cursor = @import("../renderer/cursor.zig");
 const dmabuf_mod = @import("../renderer/dmabuf.zig");
 const input_mod = @import("../input/input.zig");
+const idle_mod = @import("../power/idle.zig");
 const session = @import("../session/session.zig");
 
 pub const Rect = window.Rect;
@@ -267,6 +268,14 @@ pub const Server = struct {
     shell_restarts: u32 = 0,
     shell_restart_at_ms: i64 = 0,
 
+    /// Idle tracking and built-in display sleep.
+    power: idle_mod.Power = idle_mod.Power.init(0, idle_mod.default_display_sleep_secs),
+    idle_notifications: std.ArrayList(*IdleNotification) = .empty,
+    output_powers: std.ArrayList(*OutputPower) = .empty,
+    idle_inhibitors: std.ArrayList(*IdleInhibitor) = .empty,
+    wake_key_pending: bool = false,
+    wake_key_was_off: bool = false,
+
     pub fn create(gpa: std.mem.Allocator, cfg: *config_mod.Config, be: *backend_mod.Backend, mode: session.Mode, socket: ?[]const u8) !*Server {
         const display = c.wl_display_create() orelse return error.DisplayCreateFailed;
         const self = try gpa.create(Server);
@@ -286,6 +295,7 @@ pub const Server = struct {
                 .workspace_count = cfg.workspace_count,
             }),
             .keymap = try keymap_mod.Keymap.init(gpa, cfg.keyboard_layout, cfg.keyboard_variant, cfg.keyboard_options),
+            .power = idle_mod.Power.init(nowNs(), cfg.display_sleep_secs),
         };
         g_server = self;
 
@@ -308,6 +318,9 @@ pub const Server = struct {
         _ = c.wl_global_create(d, &c.wl_subcompositor_interface, 1, self, bindSubcompositor) orelse return error.GlobalFailed;
         _ = c.wl_global_create(d, &c.zxdg_decoration_manager_v1_interface, 1, self, bindDecorationManager) orelse return error.GlobalFailed;
         _ = c.wl_global_create(d, &c.zwp_linux_dmabuf_v1_interface, 4, self, bindDmabuf) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.ext_idle_notifier_v1_interface, 2, self, bindIdleNotifier) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.zwlr_output_power_manager_v1_interface, 1, self, bindOutputPowerManager) orelse return error.GlobalFailed;
+        _ = c.wl_global_create(d, &c.zwp_idle_inhibit_manager_v1_interface, 1, self, bindInhibitManager) orelse return error.GlobalFailed;
 
         if (socket) |name| {
             const z = try gpa.dupeSentinel(u8, name, 0);
@@ -358,6 +371,9 @@ pub const Server = struct {
         self.keyboards.deinit(self.gpa);
         self.data_devices.deinit(self.gpa);
         self.placements.deinit(self.gpa);
+        self.idle_notifications.deinit(self.gpa);
+        self.output_powers.deinit(self.gpa);
+        self.idle_inhibitors.deinit(self.gpa);
         if (self.shell_cmd) |sc| self.gpa.free(sc);
         self.children.deinit(self.gpa);
         self.keymap.deinit();
@@ -737,6 +753,13 @@ pub const Server = struct {
             },
             else => {},
         }
+        if (!self.backend.isDisplayOn()) {
+            // Display is off (DPMS): do not render or submit page flips, but
+            // keep clients running by completing their frame callbacks.
+            self.sendFrameCallbacks();
+            c.wl_display_flush_clients(self.display);
+            return;
+        }
         if (!self.needs_render) return;
         self.needs_render = false;
         self.updateReserved();
@@ -908,6 +931,16 @@ pub const Server = struct {
         // System keys are handled by the compositor itself, before any binding
         // or client sees them, independent of which surface has keyboard focus.
         const sys = self.keymap.systemAction(evdev_key);
+        // A key (and the release of a key) that only woke the display is not
+        // delivered to bindings or clients. Ctrl/Alt system keys still work.
+        if (self.wake_key_pending and sys == .none) {
+            self.wake_key_pending = false;
+            const edge: idle_mod.InputEdge = if (pressed) .key_press else .key_release;
+            if (idle_mod.absorbWakeInput(&self.power, self.wake_key_was_off, edge, evdev_key)) {
+                log.debug("power: absorbed wake key {d}", .{evdev_key});
+                return;
+            }
+        }
         switch (sys) {
             .none => {},
             .switch_vt => |vt| {
@@ -1136,25 +1169,37 @@ pub const Server = struct {
                     const k = c.libinput_event_get_keyboard_event(ev);
                     const key = c.libinput_event_keyboard_get_key(k);
                     const pressed = c.libinput_event_keyboard_get_key_state(k) == c.LIBINPUT_KEY_STATE_PRESSED;
+                    const was_off = noteActivity(self);
+                    self.wake_key_pending = true;
+                    self.wake_key_was_off = was_off;
                     self.handleKey(key, pressed);
+                    self.wake_key_pending = false;
                 },
                 .motion => {
                     const p = c.libinput_event_get_pointer_event(ev);
-                    self.pointerMotion(self.pointer_x + c.libinput_event_pointer_get_dx(p), self.pointer_y + c.libinput_event_pointer_get_dy(p));
+                    const was_off = noteActivity(self);
+                    if (!was_off) self.pointerMotion(self.pointer_x + c.libinput_event_pointer_get_dx(p), self.pointer_y + c.libinput_event_pointer_get_dy(p));
                 },
                 .motion_absolute => {
                     const p = c.libinput_event_get_pointer_event(ev);
                     const info = self.backend.outputInfo(0);
-                    self.pointerMotion(
+                    const was_off = noteActivity(self);
+                    if (!was_off) self.pointerMotion(
                         c.libinput_event_pointer_get_absolute_x_transformed(p, @intCast(info.logicalWidth())),
                         c.libinput_event_pointer_get_absolute_y_transformed(p, @intCast(info.logicalHeight())),
                     );
                 },
                 .button => {
                     const p = c.libinput_event_get_pointer_event(ev);
-                    self.pointerButton(c.libinput_event_pointer_get_button(p), c.libinput_event_pointer_get_button_state(p) == c.LIBINPUT_BUTTON_STATE_PRESSED);
+                    const pressed = c.libinput_event_pointer_get_button_state(p) == c.LIBINPUT_BUTTON_STATE_PRESSED;
+                    const button = c.libinput_event_pointer_get_button(p);
+                    const was_off = noteActivity(self);
+                    const edge: idle_mod.InputEdge = if (pressed) .button_press else .button_release;
+                    if (!idle_mod.absorbWakeInput(&self.power, was_off, edge, button)) self.pointerButton(button, pressed);
                 },
                 .axis => {
+                    const was_off = noteActivity(self);
+                    if (was_off) continue;
                     const p = c.libinput_event_get_pointer_event(ev);
                     if (c.libinput_event_pointer_has_axis(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL) != 0) {
                         self.pointerAxisDiscrete(0, c.libinput_event_pointer_get_scroll_value(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL), @intFromFloat(c.libinput_event_pointer_get_scroll_value_v120(p, c.LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)));
@@ -2408,6 +2453,7 @@ fn onTimer(data: ?*anyopaque) callconv(.c) c_int {
 
 fn onRenderTimer(data: ?*anyopaque) callconv(.c) c_int {
     const server = serverOf(data);
+    checkIdle(server);
     server.render();
     _ = c.wl_event_source_timer_update(render_timer, 16);
     return 0;
@@ -2431,7 +2477,13 @@ fn onSeatFd(_: c_int, _: u32, data: ?*anyopaque) callconv(.c) c_int {
     const server = serverOf(data);
     switch (server.backend.*) {
         .drm => |*d| {
+            const was_active = d.active;
             d.dispatchSeat();
+            if (!was_active and d.active and !server.power.display_on) {
+                // Coming back from another VT: the display is lit again.
+                server.power.setDisplay(true);
+                notifyOutputPower(server);
+            }
             if (d.needs_repaint) {
                 d.needs_repaint = false;
                 server.scheduleRender();
@@ -2587,6 +2639,7 @@ test {
     _ = @import("../renderer/dmabuf.zig");
     _ = @import("../session/env.zig");
     _ = @import("../core/cli.zig");
+    _ = @import("../power/idle.zig");
     _ = @import("../config/config.zig");
     _ = @import("../workspace/workspace.zig");
 }
@@ -3143,4 +3196,246 @@ fn isBelow(parent: *Surface, ch: *Subsurface) bool {
         if (x == ch) return true;
     }
     return false;
+}
+
+// ============================================ idle / DPMS / power protocols
+
+pub fn nowNs() i128 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+}
+
+const IdleNotification = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    state: idle_mod.Notification,
+};
+
+const OutputPower = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+    output_index: usize,
+    inert: bool = false,
+};
+
+const IdleInhibitor = struct {
+    server: *Server,
+    resource: *c.wl_resource,
+};
+
+/// Record user activity. Returns true if the display was off before (the
+/// event woke it and should be absorbed).
+fn noteActivity(self: *Server) bool {
+    const was_off = !self.power.display_on;
+    _ = self.power.noteActivity(nowNs());
+    if (was_off) {
+        log.info("power: user activity, waking display", .{});
+        self.backend.setPower(true);
+        self.needs_render = true;
+        notifyOutputPower(self);
+    }
+    for (self.idle_notifications.items) |n| {
+        if (n.state.onActivity() == .resumed) c.ext_idle_notification_v1_send_resumed(n.resource);
+    }
+    return was_off;
+}
+
+/// Change display power (internal idle timer or output-power client).
+fn setDisplayPower(self: *Server, on: bool) void {
+    if (self.power.display_on == on) return;
+    self.power.setDisplay(on);
+    self.backend.setPower(on);
+    if (on) self.needs_render = true;
+    log.info("power: display {s}", .{if (on) "on" else "off"});
+    notifyOutputPower(self);
+}
+
+fn notifyOutputPower(self: *Server) void {
+    const mode = idle_mod.onToMode(self.power.display_on);
+    for (self.output_powers.items) |p| {
+        if (!p.inert) c.zwlr_output_power_v1_send_mode(p.resource, mode);
+    }
+}
+
+/// Periodic check: built-in display sleep and idle notifications.
+fn checkIdle(self: *Server) void {
+    const now = nowNs();
+    if (self.power.shouldSleep(now)) {
+        log.info("power: idle for {d}s, turning display off", .{self.power.sleep_secs});
+        setDisplayPower(self, false);
+    }
+    for (self.idle_notifications.items) |n| {
+        switch (n.state.evaluate(&self.power, now)) {
+            .idled => c.ext_idle_notification_v1_send_idled(n.resource),
+            .resumed => c.ext_idle_notification_v1_send_resumed(n.resource),
+            .none => {},
+        }
+    }
+}
+
+fn recountInhibitors(self: *Server) void {
+    self.power.inhibitors = @intCast(self.idle_inhibitors.items.len);
+}
+
+// ----------------------------------------------------- ext-idle-notify-v1
+
+fn idleNotificationDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const n = cast(IdleNotification, c.wl_resource_get_user_data(resource) orelse return);
+    removePtr(*IdleNotification, &n.server.idle_notifications, n);
+    n.server.gpa.destroy(n);
+}
+
+const idle_notification_impl = c.struct_ext_idle_notification_v1_interface{
+    .destroy = resourceDestroyReq,
+};
+
+fn createIdleNotification(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, timeout: u32, ignore_inhibitors: bool) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.ext_idle_notification_v1_interface, c.wl_resource_get_version(resource), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const n = server.gpa.create(IdleNotification) catch {
+        c.wl_resource_set_implementation(res, &idle_notification_impl, null, null);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    n.* = .{ .server = server, .resource = res, .state = .{ .timeout_ms = timeout, .ignore_inhibitors = ignore_inhibitors } };
+    c.wl_resource_set_implementation(res, &idle_notification_impl, n, idleNotificationDestroyed);
+    server.idle_notifications.append(server.gpa, n) catch {};
+}
+
+fn idleGetNotification(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, timeout: u32, _: ?*c.wl_resource) callconv(.c) void {
+    createIdleNotification(client, resource, id, timeout, false);
+}
+
+fn idleGetInputNotification(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, timeout: u32, _: ?*c.wl_resource) callconv(.c) void {
+    createIdleNotification(client, resource, id, timeout, true);
+}
+
+const idle_notifier_impl = c.struct_ext_idle_notifier_v1_interface{
+    .destroy = resourceDestroyReq,
+    .get_idle_notification = idleGetNotification,
+    .get_input_idle_notification = idleGetInputNotification,
+};
+
+fn bindIdleNotifier(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    const res = c.wl_resource_create(client, &c.ext_idle_notifier_v1_interface, @intCast(@min(version, 2)), id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &idle_notifier_impl, data, null);
+}
+
+// ------------------------------------------ wlr-output-power-management-v1
+
+fn outputPowerDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const p = cast(OutputPower, c.wl_resource_get_user_data(resource) orelse return);
+    removePtr(*OutputPower, &p.server.output_powers, p);
+    p.server.gpa.destroy(p);
+}
+
+fn outputPowerSetMode(_: ?*c.wl_client, resource: ?*c.wl_resource, mode: u32) callconv(.c) void {
+    const p = cast(OutputPower, c.wl_resource_get_user_data(resource) orelse return);
+    if (p.inert) return;
+    const on = idle_mod.modeToOn(mode) orelse {
+        c.wl_resource_post_error(resource, c.ZWLR_OUTPUT_POWER_V1_ERROR_INVALID_MODE, "invalid power mode %u", mode);
+        return;
+    };
+    const before = p.server.power.display_on;
+    setDisplayPower(p.server, on);
+    // A change is broadcast to every power object; otherwise confirm to the requester.
+    if (before == p.server.power.display_on)
+        c.zwlr_output_power_v1_send_mode(p.resource, idle_mod.onToMode(p.server.power.display_on));
+}
+
+const output_power_impl = c.struct_zwlr_output_power_v1_interface{
+    .set_mode = outputPowerSetMode,
+    .destroy = resourceDestroyReq,
+};
+
+fn outputPowerGet(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, output_res: ?*c.wl_resource) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.zwlr_output_power_v1_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    var index: ?usize = null;
+    if (output_res) |ores| {
+        for (server.output_resources.items) |o| if (o.resource == ores) {
+            index = o.index;
+        };
+    }
+    const p = server.gpa.create(OutputPower) catch {
+        c.wl_resource_set_implementation(res, &output_power_impl, null, null);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    p.* = .{ .server = server, .resource = res, .output_index = index orelse 0, .inert = index == null };
+    c.wl_resource_set_implementation(res, &output_power_impl, p, outputPowerDestroyed);
+    server.output_powers.append(server.gpa, p) catch {};
+    if (p.inert) {
+        c.zwlr_output_power_v1_send_failed(res);
+        return;
+    }
+    c.zwlr_output_power_v1_send_mode(res, idle_mod.onToMode(server.power.display_on));
+}
+
+const output_power_manager_impl = c.struct_zwlr_output_power_manager_v1_interface{
+    .get_output_power = outputPowerGet,
+    .destroy = resourceDestroyReq,
+};
+
+fn bindOutputPowerManager(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    _ = version;
+    const res = c.wl_resource_create(client, &c.zwlr_output_power_manager_v1_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &output_power_manager_impl, data, null);
+}
+
+// ------------------------------------------------- idle-inhibit-unstable-v1
+
+fn inhibitorDestroyed(resource: ?*c.wl_resource) callconv(.c) void {
+    const inh = cast(IdleInhibitor, c.wl_resource_get_user_data(resource) orelse return);
+    removePtr(*IdleInhibitor, &inh.server.idle_inhibitors, inh);
+    recountInhibitors(inh.server);
+    inh.server.gpa.destroy(inh);
+}
+
+const inhibitor_impl = c.struct_zwp_idle_inhibitor_v1_interface{
+    .destroy = resourceDestroyReq,
+};
+
+fn inhibitCreate(client: ?*c.wl_client, resource: ?*c.wl_resource, id: u32, _: ?*c.wl_resource) callconv(.c) void {
+    const server = serverOf(c.wl_resource_get_user_data(resource));
+    const res = c.wl_resource_create(client, &c.zwp_idle_inhibitor_v1_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    const inh = server.gpa.create(IdleInhibitor) catch {
+        c.wl_resource_set_implementation(res, &inhibitor_impl, null, null);
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    inh.* = .{ .server = server, .resource = res };
+    c.wl_resource_set_implementation(res, &inhibitor_impl, inh, inhibitorDestroyed);
+    server.idle_inhibitors.append(server.gpa, inh) catch {};
+    recountInhibitors(server);
+}
+
+const inhibit_manager_impl = c.struct_zwp_idle_inhibit_manager_v1_interface{
+    .destroy = resourceDestroyReq,
+    .create_inhibitor = inhibitCreate,
+};
+
+fn bindInhibitManager(client: ?*c.wl_client, data: ?*anyopaque, version: u32, id: u32) callconv(.c) void {
+    _ = version;
+    const res = c.wl_resource_create(client, &c.zwp_idle_inhibit_manager_v1_interface, 1, id) orelse {
+        c.wl_client_post_no_memory(client);
+        return;
+    };
+    c.wl_resource_set_implementation(res, &inhibit_manager_impl, data, null);
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.3 — 2026-12-27
+
+- 新增 DRM DPMS 显示电源控制：通过 connector 的 `DPMS` 属性切换 `DRM_MODE_DPMS_OFF` / `DRM_MODE_DPMS_ON`；熄屏期间不提交 `drmModePageFlip`（避免 amdgpu 在 DPMS OFF 时卡住或报错），事件循环继续处理 libinput、Wayland 客户端与定时器，并向客户端发送 frame callback；唤醒时重新 modeset 并立即重绘，清除遗留的 pending flip。
+- 内置空闲熄屏：默认 600 秒（10 分钟）无键鼠输入后关闭显示器；可用配置 `display_sleep_secs`（别名 `display_sleep`、`dpms_timeout_secs`）或命令行 `--display-sleep <秒>` 修改，`0` 表示禁用。任意输入立即唤醒，唤醒用的那次按键/点击及其释放不会传给应用；Ctrl+Alt+F1..F12 与 Ctrl+Alt+Backspace 仍有效。
+- 新增 `ext_idle_notifier_v1` v2（`get_idle_notification`、`get_input_idle_notification`，`idled`/`resumed`）。
+- 新增 `zwlr_output_power_manager_v1` / `zwlr_output_power_v1`：客户端可开关显示器电源，电源状态变化（包括内置熄屏与输入唤醒）会通知所有绑定的客户端。
+- 新增 `zwp_idle_inhibit_manager_v1`：存在 idle inhibitor 时暂停内置熄屏与普通 idle 通知。
+- headless 后端记录模拟的显示电源状态，便于测试。
+
 ## 0.2.2 — 2026-12-26
 
 - 依赖审计：确认纯现代原生 Wayland + DRM/KMS + DMA-BUF 技术栈，无 X11/XWayland 或旧协议依赖。

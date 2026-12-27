@@ -9,7 +9,7 @@ const server_mod = @import("wayland/server.zig");
 const session = @import("session/session.zig");
 const env_mod = @import("session/env.zig");
 
-pub const version = "0.2.2";
+pub const version = "0.2.3";
 
 /// Make sure XDG_RUNTIME_DIR exists (tests / minimal environments).
 fn ensureRuntimeDir(gpa: std.mem.Allocator) void {
@@ -81,6 +81,13 @@ pub fn main(init: std.process.Init) !u8 {
     ensureRuntimeDir(gpa);
 
     log.info("azc {s} starting: mode={s} backend={s}", .{ version, opts.mode.name(), if (opts.headless) "headless" else "drm" });
+
+    if (opts.display_sleep_secs) |secs| cfg.display_sleep_secs = secs;
+    if (cfg.display_sleep_secs == 0) {
+        log.info("display sleep: disabled", .{});
+    } else {
+        log.info("display sleep: after {d}s idle", .{cfg.display_sleep_secs});
+    }
 
     var be: backend_mod.Backend = undefined;
     if (opts.headless) {

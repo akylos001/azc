@@ -16,9 +16,19 @@ pub const Options = struct {
     exit_after_ms: ?u64 = null,
     /// Do not auto-start `azs` in --session mode.
     no_autostart: bool = false,
+    /// Idle display sleep timeout override in seconds (0 = disabled).
+    display_sleep_secs: ?u32 = null,
 };
 
-pub const ParseError = error{ UnknownOption, MissingValue, ConflictingModes };
+pub const max_display_sleep_secs: u32 = 7 * 24 * 3600;
+
+fn parseSleep(v: []const u8) ParseError!u32 {
+    const n = std.fmt.parseInt(u32, v, 10) catch return error.InvalidValue;
+    if (n > max_display_sleep_secs) return error.InvalidValue;
+    return n;
+}
+
+pub const ParseError = error{ UnknownOption, MissingValue, InvalidValue, ConflictingModes };
 
 pub fn parse(args: []const []const u8) ParseError!Options {
     var o = Options{};
@@ -55,6 +65,12 @@ pub fn parse(args: []const []const u8) ParseError!Options {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             o.exec = args[i];
+        } else if (std.mem.eql(u8, a, "--display-sleep")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            o.display_sleep_secs = try parseSleep(args[i]);
+        } else if (std.mem.startsWith(u8, a, "--display-sleep=")) {
+            o.display_sleep_secs = try parseSleep(a[16..]);
         } else if (std.mem.eql(u8, a, "--exit-after-ms")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
@@ -82,6 +98,7 @@ pub const help_text =
     \\  --config, -c <path>  Configuration file (default: $XDG_CONFIG_HOME/azc/config)
     \\  --socket <name>      Wayland socket name (default: auto, wayland-N)
     \\  --exec, -e <cmd>     Start <cmd> via /bin/sh with WAYLAND_DISPLAY set to this compositor
+    \\  --display-sleep <s>  Idle seconds before displays turn off (DPMS); 0 disables [default 600]
     \\  --exit-after-ms <n>  Exit cleanly after n milliseconds (testing)
     \\  --debug              Verbose logging
     \\  --version, -v        Print version
@@ -121,4 +138,14 @@ test "autostart flag parsing" {
     try std.testing.expect(!shouldAutostartShell(try parse(&.{ "azc", "--greeter" })));
     try std.testing.expect(!shouldAutostartShell(try parse(&.{ "azc", "--headless" })));
     try std.testing.expect(!shouldAutostartShell(try parse(&.{ "azc", "--exec", "foot" })));
+}
+
+test "display sleep CLI parsing" {
+    const d = try parse(&.{"azc"});
+    try std.testing.expect(d.display_sleep_secs == null);
+    try std.testing.expectEqual(@as(u32, 300), (try parse(&.{ "azc", "--display-sleep", "300" })).display_sleep_secs.?);
+    try std.testing.expectEqual(@as(u32, 0), (try parse(&.{ "azc", "--display-sleep=0" })).display_sleep_secs.?);
+    try std.testing.expectError(error.MissingValue, parse(&.{ "azc", "--display-sleep" }));
+    try std.testing.expectError(error.InvalidValue, parse(&.{ "azc", "--display-sleep", "abc" }));
+    try std.testing.expectError(error.InvalidValue, parse(&.{ "azc", "--display-sleep=-5" }));
 }

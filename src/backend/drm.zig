@@ -33,6 +33,8 @@ pub const DrmOutput = struct {
     prev_fb: u32 = 0,
     flip_pending: bool = false,
     modeset_done: bool = false,
+    /// Connector "DPMS" property id (0 = not found).
+    dpms_prop: u32 = 0,
     dumb: [2]DumbBuffer = .{ .{}, .{} },
     front: usize = 0,
     sw: ?software.SoftwareRenderer = null,
@@ -82,6 +84,8 @@ pub const Drm = struct {
     flip_error_logged: bool = false,
     active: bool = true,
     needs_repaint: bool = true,
+    /// Display power (DPMS). While false no page flips are submitted.
+    display_on: bool = true,
 
     pub const Error = error{ NoSeat, SeatInactive, NoDrmDevice, NoConnectedOutput, OutOfMemory };
 
@@ -220,6 +224,7 @@ pub const Drm = struct {
             const nm = std.fmt.bufPrint(&nb, "{s}-{d}", .{ connectorTypeName(conn.*.connector_type), conn.*.connector_type_id }) catch "DRM";
             o.info.setName(nm);
             o.active = true;
+            o.dpms_prop = findConnectorProperty(self.drm_fd, conn.*.connector_id, "DPMS");
             x += o.info.logicalWidth();
             self.outputs[self.output_count] = o;
             self.output_count += 1;
@@ -376,7 +381,10 @@ pub const Drm = struct {
                 o.flip_pending = false;
                 if (self.active) o.modeset_done = false;
             }
-            if (self.active) self.needs_repaint = true;
+            if (self.active) {
+                self.needs_repaint = true;
+                self.display_on = true;
+            }
             log.info("drm: seat {s}", .{if (self.active) "enabled" else "disabled"});
         }
     }
@@ -398,6 +406,8 @@ pub const Drm = struct {
     pub fn presentOutput(self: *Drm, index: usize) void {
         const o = &self.outputs[index];
         if (!o.active or !self.active) return;
+        // amdgpu may stall or reject drmModePageFlip while DPMS is off.
+        if (!self.display_on) return;
         if (self.use_gl) {
             const bo = c.gbm_surface_lock_front_buffer(o.gbm_surface) orelse return;
             const fb = fbForBo(self.drm_fd, bo) orelse {
@@ -449,7 +459,46 @@ pub const Drm = struct {
         }
     }
 
+    pub fn isDisplayOn(self: *const Drm) bool {
+        return self.display_on;
+    }
+
+    /// Turn all outputs off (DPMS_OFF) or on (DPMS_ON).
+    ///
+    /// Off: the connector DPMS property is set to OFF; rendering/page flips
+    /// are skipped until the display is turned on again.
+    /// On: DPMS is set to ON, stale pending flips are dropped, every output is
+    /// re-modeset with a freshly rendered frame so the screen wakes instantly.
+    pub fn setPower(self: *Drm, on: bool) void {
+        if (on == self.display_on) return;
+        var applied = false;
+        for (self.outputs[0..self.output_count]) |*o| {
+            if (o.dpms_prop == 0) continue;
+            const value: u64 = if (on) c.DRM_MODE_DPMS_ON else c.DRM_MODE_DPMS_OFF;
+            if (c.drmModeConnectorSetProperty(self.drm_fd, o.connector_id, o.dpms_prop, value) == 0) {
+                applied = true;
+            } else {
+                log.warn("drm: setting DPMS {s} failed for {s}", .{ if (on) "on" else "off", o.info.nameSlice() });
+            }
+        }
+        self.display_on = on;
+        if (on) {
+            for (self.outputs[0..self.output_count], 0..) |*o, i| {
+                if (o.flip_pending and self.use_gl and pending_bo[i] != null) {
+                    // The flip queued before power-off will not complete.
+                    c.gbm_surface_release_buffer(o.gbm_surface, pending_bo[i]);
+                    pending_bo[i] = null;
+                }
+                o.flip_pending = false;
+                o.modeset_done = false;
+            }
+            self.needs_repaint = true;
+        }
+        log.info("drm: display power {s}{s}", .{ if (on) "on" else "off", if (applied) "" else " (no DPMS property; state tracked only)" });
+    }
+
     pub fn deinit(self: *Drm) void {
+        if (!self.display_on and self.active) self.setPower(true);
         if (self.input) |*in| in.deinit();
         self.input = null;
         for (self.outputs[0..self.output_count]) |*o| {
@@ -525,6 +574,18 @@ fn fbForBo(fd: c_int, bo: *c.struct_gbm_bo) ?u32 {
     }
     c.gbm_bo_set_user_data(bo, @ptrFromInt(fb), destroyFb);
     return fb;
+}
+
+fn findConnectorProperty(fd: c_int, connector_id: u32, name: []const u8) u32 {
+    const props = c.drmModeObjectGetProperties(fd, connector_id, c.DRM_MODE_OBJECT_CONNECTOR) orelse return 0;
+    defer c.drmModeFreeObjectProperties(props);
+    var i: u32 = 0;
+    while (i < props.*.count_props) : (i += 1) {
+        const prop = c.drmModeGetProperty(fd, props.*.props[i]) orelse continue;
+        defer c.drmModeFreeProperty(prop);
+        if (std.mem.eql(u8, std.mem.sliceTo(&prop.*.name, 0), name)) return prop.*.prop_id;
+    }
+    return 0;
 }
 
 fn findCrtc(fd: c_int, res: c.drmModeResPtr, conn: c.drmModeConnectorPtr, used: *u32) ?u32 {

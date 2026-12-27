@@ -10,6 +10,9 @@ const protocols = [_]Protocol{
     .{ .xml = "protocols/wlr-layer-shell-unstable-v1.xml", .name = "wlr-layer-shell-unstable-v1" },
     .{ .xml = "protocols/xdg-decoration-unstable-v1.xml", .name = "xdg-decoration-unstable-v1" },
     .{ .xml = "protocols/linux-dmabuf-unstable-v1.xml", .name = "linux-dmabuf-unstable-v1" },
+    .{ .xml = "protocols/ext-idle-notify-v1.xml", .name = "ext-idle-notify-v1" },
+    .{ .xml = "protocols/wlr-output-power-management-unstable-v1.xml", .name = "wlr-output-power-management-unstable-v1" },
+    .{ .xml = "protocols/idle-inhibit-unstable-v1.xml", .name = "idle-inhibit-unstable-v1" },
 };
 
 const Generated = struct {
@@ -60,6 +63,9 @@ pub fn build(b: *std.Build) void {
         \\#include "wlr-layer-shell-unstable-v1-server-protocol.h"
         \\#include "xdg-decoration-unstable-v1-server-protocol.h"
         \\#include "linux-dmabuf-unstable-v1-server-protocol.h"
+        \\#include "ext-idle-notify-v1-server-protocol.h"
+        \\#include "wlr-output-power-management-unstable-v1-server-protocol.h"
+        \\#include "idle-inhibit-unstable-v1-server-protocol.h"
         \\#include <libdrm/drm.h>
         \\#include <libdrm/drm_mode.h>
         \\#include <xf86drm.h>
@@ -129,6 +135,9 @@ pub fn build(b: *std.Build) void {
         \\#include "wlr-layer-shell-unstable-v1-client-protocol.h"
         \\#include "xdg-decoration-unstable-v1-client-protocol.h"
         \\#include "linux-dmabuf-unstable-v1-client-protocol.h"
+        \\#include "ext-idle-notify-v1-client-protocol.h"
+        \\#include "wlr-output-power-management-unstable-v1-client-protocol.h"
+        \\#include "idle-inhibit-unstable-v1-client-protocol.h"
         \\#include <sys/mman.h>
         \\#include <unistd.h>
         \\#include <fcntl.h>
@@ -147,6 +156,7 @@ pub fn build(b: *std.Build) void {
         "tests/unit/config_test.zig",
         "tests/unit/hardware_test.zig",
         "tests/unit/protocols_test.zig",
+        "tests/unit/power_test.zig",
         "tests/protocol/protocol_test.zig",
         "tests/integration/headless_client_test.zig",
     };

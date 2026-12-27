@@ -67,6 +67,8 @@ pub const Config = struct {
     repeat_delay: i32 = 600,
     /// Command started in --session mode when --exec is not given (optional).
     session_exec: []const u8 = "",
+    /// Built-in idle display sleep timeout in seconds (0 = disabled).
+    display_sleep_secs: u32 = 600,
     binds: std.ArrayList(Bind) = .empty,
     warnings: usize = 0,
 
@@ -201,6 +203,8 @@ pub const Config = struct {
             self.repeat_delay = parseInt(i32, value, 0, 10000) orelse self.keep(key, value, self.repeat_delay);
         } else if (eql(key, "session_exec")) {
             self.session_exec = try self.dup(value);
+        } else if (eql(key, "display_sleep_secs") or eql(key, "display_sleep") or eql(key, "dpms_timeout_secs")) {
+            self.display_sleep_secs = parseInt(u32, value, 0, 7 * 24 * 3600) orelse self.keep(key, value, self.display_sleep_secs);
         } else {
             self.warnings += 1;
             log.warn("config: unknown key '{s}'", .{key});
