@@ -77,7 +77,7 @@ pub const help_text =
     \\
     \\Options:
     \\  --session            Run as the normal desktop session compositor (hosts AZS) [default]
-    \\  --greeter            Run as the login compositor (hosts AZG; greetd handles PAM)
+    \\  --greeter            Run as the login compositor (hosts AZG; azgd handles PAM)
     \\  --headless           Use the headless backend (no TTY/GPU takeover; for testing)
     \\  --config, -c <path>  Configuration file (default: $XDG_CONFIG_HOME/azc/config)
     \\  --socket <name>      Wayland socket name (default: auto, wayland-N)

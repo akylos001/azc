@@ -9,7 +9,7 @@ const server_mod = @import("wayland/server.zig");
 const session = @import("session/session.zig");
 const env_mod = @import("session/env.zig");
 
-pub const version = "0.2.1";
+pub const version = "0.2.2";
 
 /// Make sure XDG_RUNTIME_DIR exists (tests / minimal environments).
 fn ensureRuntimeDir(gpa: std.mem.Allocator) void {

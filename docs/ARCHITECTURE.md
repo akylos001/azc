@@ -3,7 +3,7 @@
 ## 定位
 
 AZC 是 AZRNOS 的原生 Wayland 合成器，独立自包含，不依赖 AZ-UI / AZ-Common 等公共仓库。
-AZS 与 AZG 作为普通 Wayland 客户端运行在 AZC 之上；AZG 通过 greetd 的 Unix Socket IPC 完成认证，AZC 本身不调用 PAM。
+AZS 与 AZG 作为普通 Wayland 客户端运行在 AZC 之上；AZG 通过 azgd 的 Unix Socket IPC 完成认证，AZC 本身不调用 PAM。
 
 ## 模块
 

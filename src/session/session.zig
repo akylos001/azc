@@ -1,6 +1,6 @@
 //! Session modes: --session (normal desktop session hosting AZS) and
-//! --greeter (greetd launches `azc --greeter`, which hosts AZG).
-//! AZC never performs authentication itself; greetd owns PAM.
+//! --greeter (azgd launches `azc --greeter`, which hosts AZG).
+//! AZC never performs authentication itself; azgd owns PAM.
 
 pub const Mode = enum {
     session,

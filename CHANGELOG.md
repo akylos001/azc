@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2 — 2026-12-26
+
+- 依赖审计：确认纯现代原生 Wayland + DRM/KMS + DMA-BUF 技术栈，无 X11/XWayland 或旧协议依赖。
+- 同步更新 `--greeter` 说明、文档与 Arch `PKGBUILD` 以配合自研登录守护进程 `azgd`（移除对 `greetd` 的引用）。
+
 ## [0.2.1] - 2026-12-26
 
 ### Fixed

@@ -1,11 +1,11 @@
 # Maintainer: Akylos
 pkgname=azc
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc="AZRNOS Compositor - native Wayland compositor written in Zig"
 arch=('x86_64')
 license=('MIT')
-depends=('wayland' 'libdrm' 'mesa' 'libinput' 'libxkbcommon' 'seatd' 'pixman' 'systemd-libs')
+depends=('wayland' 'libdrm' 'mesa' 'libinput' 'libxkbcommon' 'seatd' 'systemd-libs' 'pixman')
 makedepends=('zig>=0.17.1' 'wayland-protocols' 'pkgconf')
 # Build from a local checkout: place this PKGBUILD in the repository root's packaging/arch
 # and run `makepkg -s`. Protocol XML is bundled, so no network access is needed.
