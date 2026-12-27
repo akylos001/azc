@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.4 — 2026-12-27
+
+- 修复多应用压力测试中 `azc` 在 `wl_callback_send_done` 崩溃（`General protection exception`，SIGABRT）的问题：同一 `wl_surface` 在一帧内累积两个及以上 `wl_surface.frame` 回调时，`sendFrameCallbacks` 在遍历 `s.callbacks` 的同时调用 `wl_resource_destroy`，其析构函数 `callbackDestroyed` 会从列表中 `orderedRemove` 该项，Zig 0.17 会把空出的槽位填成 `undefined`（0xAA…），下一次迭代便把这个悬空指针传给了 `wl_callback_send_done`。现在发送前先把待发送列表整体摘出，再逐个发送 `done` 并销毁；客户端提前断开或销毁 surface 的路径保持安全。
+- 新增集成测试：多个待发送 frame 回调、回调未触发前销毁 surface、客户端带着待发送回调断开连接。
+
 ## 0.2.3 — 2026-12-27
 
 - 新增 DRM DPMS 显示电源控制：通过 connector 的 `DPMS` 属性切换 `DRM_MODE_DPMS_OFF` / `DRM_MODE_DPMS_ON`；熄屏期间不提交 `drmModePageFlip`（避免 amdgpu 在 DPMS OFF 时卡住或报错），事件循环继续处理 libinput、Wayland 客户端与定时器，并向客户端发送 frame callback；唤醒时重新 modeset 并立即重绘，清除遗留的 pending flip。

@@ -326,3 +326,126 @@ test "integration: malformed client requests do not crash the compositor" {
         else => return error.AbnormalExit,
     }
 }
+
+// ------------------------------------------------ frame callback regression
+// azc <= 0.2.3 crashed in wl_callback_send_done when a surface had two or more
+// pending wl_surface.frame callbacks: destroying a fired callback removed it
+// from the surface's list while that list was being iterated.
+
+var fc_done: u32 = 0;
+
+fn frameDone(_: ?*anyopaque, cb: ?*c.wl_callback, _: u32) callconv(.c) void {
+    fc_done += 1;
+    c.wl_callback_destroy(cb);
+}
+const frame_listener = c.wl_callback_listener{ .done = frameDone };
+
+fn requestFrames(surf: ?*c.wl_surface, n: usize) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const cb = c.wl_surface_frame(surf);
+        _ = c.wl_callback_add_listener(cb, &frame_listener, null);
+    }
+}
+
+fn settle(display: *c.wl_display) !void {
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        if (c.wl_display_roundtrip(display) < 0) return error.CompositorGone;
+        _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 60_000_000 }, null);
+    }
+}
+
+fn bindGlobals(display: *c.wl_display, g: *Globals) !void {
+    data_ptr = g;
+    const registry = c.wl_display_get_registry(display);
+    _ = c.wl_registry_add_listener(registry, &registry_listener, null);
+    if (c.wl_display_roundtrip(display) < 0) return error.CompositorGone;
+    if (g.compositor == null) return error.NoCompositor;
+}
+
+test "integration: many pending frame callbacks, early surface destroy and client disconnect" {
+    const socket = "azc-itest-4";
+    var child = try spawnAzc(socket, &.{});
+    defer child.kill(std.testing.io);
+    try waitForSocket(socket);
+
+    // 1. Several frame callbacks queued on one surface before the next frame.
+    {
+        const display = try connect(socket);
+        var g = Globals{};
+        try bindGlobals(display, &g);
+        for ([_]usize{ 2, 3, 8 }) |n| {
+            fc_done = 0;
+            const surf = c.wl_compositor_create_surface(g.compositor);
+            requestFrames(surf, n);
+            c.wl_surface_commit(surf);
+            try settle(display);
+            try std.testing.expectEqual(@as(u32, @intCast(n)), fc_done);
+            c.wl_surface_destroy(surf);
+            try std.testing.expect(c.wl_display_roundtrip(display) >= 0);
+        }
+        // Several surfaces, each with several callbacks.
+        fc_done = 0;
+        var surfs: [4]?*c.wl_surface = undefined;
+        for (&surfs) |*s| {
+            s.* = c.wl_compositor_create_surface(g.compositor);
+            requestFrames(s.*, 3);
+            c.wl_surface_commit(s.*);
+        }
+        try settle(display);
+        try std.testing.expectEqual(@as(u32, 12), fc_done);
+        for (surfs) |s| c.wl_surface_destroy(s);
+        c.wl_display_disconnect(display);
+    }
+
+    // 2. Surface destroyed while its frame callbacks are still pending.
+    {
+        const display = try connect(socket);
+        var g = Globals{};
+        try bindGlobals(display, &g);
+        const surf = c.wl_compositor_create_surface(g.compositor);
+        requestFrames(surf, 4);
+        c.wl_surface_commit(surf);
+        c.wl_surface_destroy(surf);
+        try settle(display);
+        try std.testing.expectEqual(@as(c_int, 0), c.wl_display_get_error(display));
+        c.wl_display_disconnect(display);
+    }
+
+    // 3. Client disconnects with pending frame callbacks, before they fire.
+    {
+        const display = try connect(socket);
+        var g = Globals{};
+        try bindGlobals(display, &g);
+        const surf = c.wl_compositor_create_surface(g.compositor);
+        requestFrames(surf, 5);
+        c.wl_surface_commit(surf);
+        _ = c.wl_display_flush(display);
+        _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 2_000_000 }, null);
+        c.wl_display_disconnect(display);
+    }
+    _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 200_000_000 }, null);
+
+    // 4. A fresh client must still be served and receive its frame callbacks.
+    {
+        const display = try connect(socket);
+        var g = Globals{};
+        try bindGlobals(display, &g);
+        fc_done = 0;
+        const surf = c.wl_compositor_create_surface(g.compositor);
+        requestFrames(surf, 3);
+        c.wl_surface_commit(surf);
+        try settle(display);
+        try std.testing.expectEqual(@as(u32, 3), fc_done);
+        c.wl_surface_destroy(surf);
+        c.wl_display_disconnect(display);
+    }
+
+    try std.posix.kill(child.id.?, std.posix.SIG.TERM);
+    const term = try child.wait(std.testing.io);
+    switch (term) {
+        .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+        else => return error.AbnormalExit,
+    }
+}

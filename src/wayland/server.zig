@@ -737,11 +737,19 @@ pub const Server = struct {
     fn sendFrameCallbacks(self: *Server) void {
         const t = nowMs();
         for (self.surfaces.items) |s| {
-            for (s.callbacks.items) |cb| {
+            // Detach the pending list before firing: wl_resource_destroy()
+            // runs callbackDestroyed(), which removes the callback from
+            // s.callbacks (orderedRemove poisons the vacated slot with
+            // undefined). Iterating the live list while destroying would hand
+            // a dangling 0xAA.. pointer to wl_callback_send_done as soon as a
+            // surface has two or more pending frame callbacks.
+            var pending = s.callbacks;
+            s.callbacks = .empty;
+            defer pending.deinit(self.gpa);
+            for (pending.items) |cb| {
                 c.wl_callback_send_done(cb, t);
                 c.wl_resource_destroy(cb);
             }
-            s.callbacks.clearRetainingCapacity();
         }
     }
 
